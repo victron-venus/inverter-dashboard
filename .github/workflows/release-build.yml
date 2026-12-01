@@ -133,11 +133,9 @@ jobs:
           provenance: mode=max
           cache-from: type=gha
           cache-to: type=gha,mode=max
-          labels: 'org.opencontainers.image.version=${{ steps.image-version.outputs.version }}
-
+          labels: |
+            org.opencontainers.image.version=${{ steps.image-version.outputs.version }}
             org.opencontainers.image.revision=${{ steps.image-version.outputs.revision }}
-
-            '
       - name: Verify and stage versioned release assets
         shell: bash
         env:
