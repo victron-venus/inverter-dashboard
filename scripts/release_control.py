@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import suppress
+import contextvars
 import hashlib
 import io
 import json
@@ -22,6 +24,7 @@ import queue
 import random
 import re
 import shutil
+import signal
 import stat
 
 # Subprocess calls below use argument vectors with shell=False.
@@ -34,16 +37,22 @@ import zipfile
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import BinaryIO, NamedTuple, TypedDict, cast
+from typing import BinaryIO, NamedTuple, NoReturn, TypedDict, cast
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 if __package__:
     from .async_process import (
-        ProcessOutputLimit, ProcessResult, ProcessTimeout, resolve_executable, run_process,
+        CLEANUP_TIMEOUT_SECONDS, ProcessCleanupError, ProcessOutputLimit, ProcessResult, ProcessTimeout,
+        _decode_supervisor_status, _kill_owned_process, _launch_supervised_process,
+        _process_has_exited, _require_nonreaping_wait_support,
+        resolve_executable, run_process,
     )
 else:
     from async_process import (
-        ProcessOutputLimit, ProcessResult, ProcessTimeout, resolve_executable, run_process,
+        CLEANUP_TIMEOUT_SECONDS, ProcessCleanupError, ProcessOutputLimit, ProcessResult, ProcessTimeout,
+        _decode_supervisor_status, _kill_owned_process, _launch_supervised_process,
+        _process_has_exited, _require_nonreaping_wait_support,
+        resolve_executable, run_process,
     )
 
 WORKFLOW = ".github/workflows/release-pipeline.yml"
@@ -54,6 +63,9 @@ POLICY = ".release-policy.json"
 EVIDENCE = Path(".release-evidence") / MANIFEST
 INVALID_EXECUTION_CHECK_RUN_URL = "Invalid execution check-run URL"
 CREATE_READBACK_RESPONSE_LIMIT_ERROR = "Create readback response limit exceeded"
+_API_READ_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "release_api_read_deadline", default=None,
+)
 
 
 class AssetRestriction(TypedDict):
@@ -123,11 +135,13 @@ SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,199}\Z")
 REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 ASSET_CHUNK_SIZE = 1024 * 1024
+ASSET_HTTP_HEADER_LIMIT = 64 * 1024
 ASSET_DOWNLOAD_TIMEOUT = 900
 ASSET_UPLOAD_TIMEOUT = 900
 API_READ_TIMEOUT = 30
 API_BINARY_READ_TIMEOUT = 120
 API_READ_ATTEMPTS = 3
+FINAL_PUBLICATION_READ_TIMEOUT = 12
 EXECUTING_RUN_WAIT_SECONDS = 300
 HTTP_HEADER_SEPARATOR = rb"\r?\n\r?\n"
 HTTP_HEADERS_MISSING = "GitHub response headers are missing or truncated"
@@ -468,6 +482,13 @@ def _send_asset_stream_event(
             continue
 
 
+def _close_asset_supervisor_control(launch) -> None:
+    if launch.control_fd >= 0:
+        with suppress(OSError):
+            os.close(launch.control_fd)
+        launch.control_fd = -1
+
+
 def _read_asset_pipe(
     pipe: BinaryIO, kind: str, events: queue.Queue[AssetStreamEvent],
     stopped: threading.Event,
@@ -484,89 +505,293 @@ def _read_asset_pipe(
         _send_asset_stream_event(events, stopped, kind, error)
 
 
+def _accept_asset_status(
+    chunk: bytes,
+    status_buffer: bytearray,
+    target_returncode: int | None,
+    launch,
+) -> int | None:
+    if target_returncode is not None:
+        raise GitHubError("Asset supervisor sent duplicate status")
+    status_buffer.extend(chunk)
+    if len(status_buffer) > 9:
+        raise GitHubError("Asset supervisor sent an oversized status frame")
+    if len(status_buffer) < 9:
+        return None
+    status, status_value = _decode_supervisor_status(bytes(status_buffer))
+    status_buffer.clear()
+    if status == "error":
+        raise OSError(status_value, "Asset helper could not be started")
+    launch.group_signal_attempted = True
+    group_error = _kill_owned_process(launch.process)
+    if group_error is not None:
+        launch.group_signal_error = group_error
+        _close_asset_supervisor_control(launch)
+        raise ProcessCleanupError(
+            "Asset supervisor process-group termination failed"
+        ) from group_error
+    launch.group_signaled = True
+    _close_asset_supervisor_control(launch)
+    return status_value
+
+
+def _handle_asset_stream_event(
+    kind: str,
+    value: bytes | BaseException | None,
+    ended: set[str],
+    output: _AssetWriter,
+    stderr: bytearray,
+    status_buffer: bytearray,
+    target_returncode: int | None,
+    launch,
+) -> int | None:
+    if value is None:
+        if kind == "status" and (target_returncode is None or status_buffer):
+            raise GitHubError("Asset supervisor exited without a complete status frame")
+        ended.add(kind)
+    elif isinstance(value, BaseException):
+        raise value
+    elif kind == "status":
+        return _accept_asset_status(value, status_buffer, target_returncode, launch)
+    elif kind == "stdout":
+        output.write(value)
+    else:
+        stderr.extend(value[:max(0, 65536 - len(stderr))])
+    return target_returncode
+
+
 def _drain_asset_stream(
     events: queue.Queue[AssetStreamEvent], output: _AssetWriter,
-    command: list[str], deadline: float,
-) -> bytes:
-    """Consume both pipes until EOF, bounding diagnostics and the shared deadline."""
+    command: list[str], deadline: float, launch,
+) -> tuple[bytes, int]:
+    """Drain target status and inherited pipes, then kill the live supervisor."""
     ended: set[str] = set()
     stderr = bytearray()
-    while len(ended) != 2:
+    target_returncode: int | None = None
+    status_buffer = bytearray()
+    cleanup_deadline: float | None = None
+    while len(ended) != 3:
         output.check()
-        remaining = deadline - time.monotonic()
+        active_deadline = deadline
+        if cleanup_deadline is not None:
+            active_deadline = min(active_deadline, cleanup_deadline)
+        remaining = active_deadline - time.monotonic()
         if remaining <= 0:
+            if cleanup_deadline is not None and cleanup_deadline <= deadline:
+                raise ProcessCleanupError(
+                    "Asset supervisor inherited pipes did not reach EOF before cleanup deadline"
+                )
             raise subprocess.TimeoutExpired(command, ASSET_DOWNLOAD_TIMEOUT)
         try:
             kind, value = events.get(timeout=min(0.2, remaining))
         except queue.Empty:
             continue
-        if value is None:
-            ended.add(kind)
-        elif isinstance(value, BaseException):
-            raise value
-        elif kind == "stdout":
-            output.write(value)
-        else:
-            stderr.extend(value[:max(0, 65536 - len(stderr))])
-    return bytes(stderr)
+        previous_returncode = target_returncode
+        target_returncode = _handle_asset_stream_event(
+            kind, value, ended, output, stderr, status_buffer,
+            target_returncode, launch,
+        )
+        if previous_returncode is None and target_returncode is not None:
+            cleanup_deadline = time.monotonic() + CLEANUP_TIMEOUT_SECONDS
+    if target_returncode is None:
+        raise GitHubError("Asset supervisor did not confirm target completion")
+    return bytes(stderr), target_returncode
 
 
 def _wait_for_asset_process(
     process: subprocess.Popen[bytes], output: _AssetWriter,
     command: list[str], deadline: float,
 ) -> int:
-    """Wait for the drained child while enforcing the same deadline and disk floor."""
+    """Observe the drained child without reaping until its deadline decision is made."""
     while True:
         output.check()
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise subprocess.TimeoutExpired(command, ASSET_DOWNLOAD_TIMEOUT)
-        try:
-            returncode = process.wait(timeout=min(0.2, remaining))
-            if time.monotonic() > deadline:
-                raise subprocess.TimeoutExpired(command, ASSET_DOWNLOAD_TIMEOUT)
-            return returncode
-        except subprocess.TimeoutExpired:
+        if _process_has_exited(process):
+            # Decide whether this completion met the shared deadline before
+            # wait() releases the PID that is also the isolated process-group ID.
+            output.check()
             if time.monotonic() >= deadline:
                 raise subprocess.TimeoutExpired(command, ASSET_DOWNLOAD_TIMEOUT)
+            try:
+                return process.wait(timeout=CLEANUP_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired as error:
+                raise GitHubError(
+                    "Asset transfer process could not be reaped within five seconds"
+                ) from error
+        time.sleep(min(0.05, remaining))
+
+
+def _terminate_asset_process_group(
+    process: subprocess.Popen[bytes],
+) -> OSError | None:
+    """Kill the owned group, falling back only to a still-live unreaped leader."""
+    leader_exited = _process_has_exited(process)
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        # WNOWAIT retained the leader; an absent group needs no fallback signal.
+        return None
+    except OSError as error:
+        # A leader-only fallback cannot guarantee that descendants have stopped.
+        # Keep the original failure and bounded reap even when WNOWAIT says the
+        # leader exited; its PID must not be reused for a direct signal.
+        if not leader_exited and not _process_has_exited(process):
+            try:
+                process.kill()
+            except ProcessLookupError:
+                # The owned leader exited after the non-reaping observation.
+                pass
+            except OSError:
+                # Reap below, then report that group termination failed.
+                pass
+        return error
+    return None
+
+
+def _raise_asset_group_failure(error: OSError, message: str) -> NoReturn:
+    """Raise after bounded reap when group signaling was not confirmed."""
+    raise GitHubError(message) from error
+
+
+def _asset_group_signal_error(launch, complete: bool) -> OSError | None:
+    """Attempt group cleanup once, retaining any failure from status handling."""
+    if complete:
+        return None
+    if getattr(launch, "group_signal_attempted", False):
+        return getattr(launch, "group_signal_error", None)
+    launch.group_signal_attempted = True
+    return _terminate_asset_process_group(launch.process)
+
+
+def _reap_asset_supervisor(
+    process: subprocess.Popen[bytes], complete: bool, group_error: OSError | None,
+) -> None:
+    """Boundedly reap the wrapper and preserve any unconfirmed group signal."""
+    try:
+        process_status = process.wait(timeout=CLEANUP_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired as error:
+        if group_error is not None:
+            _raise_asset_group_failure(
+                group_error,
+                "Asset supervisor termination failed and leader could not be reaped",
+            )
+        raise GitHubError("Asset transfer process could not be reaped within five seconds") from error
+    if complete and process_status != -signal.SIGKILL:
+        raise GitHubError("Asset supervisor did not exit from confirmed process-group cleanup")
+    if group_error is not None:
+        _raise_asset_group_failure(
+            group_error,
+            "Asset supervisor process-group termination failed; descendants may still be running",
+        )
+
+
+def _close_asset_streams(launch, threads: list[threading.Thread]) -> None:
+    """Close control and capture descriptors after bounded wrapper cleanup."""
+    _close_asset_supervisor_control(launch)
+    for thread in threads:
+        if thread.ident is not None:
+            thread.join(timeout=1)
+    launch.process.stdout.close()
+    launch.process.stderr.close()
+    launch.status_stream.close()
+
+
+def _finish_asset_stream(launch, threads: list[threading.Thread], complete: bool) -> None:
+    """Signal once, reap within the cleanup bound, and always close owned pipes."""
+    try:
+        group_error = _asset_group_signal_error(launch, complete)
+        _reap_asset_supervisor(launch.process, complete, group_error)
+    finally:
+        _close_asset_streams(launch, threads)
+
+
+def _start_asset_stream_readers(launch, events, stopped) -> list[threading.Thread]:
+    """Create one bounded reader per captured target and supervisor stream."""
+    process = launch.process
+    return [threading.Thread(target=_read_asset_pipe,
+                             args=(pipe, kind, events, stopped), daemon=True)
+            for pipe, kind in [
+                (process.stdout, "stdout"), (process.stderr, "stderr"),
+                (launch.status_stream, "status"),
+            ]]
+
+
+class _AssetHTTPStream:
+    """Frame gh --include output without charging headers or error bodies to the asset."""
+
+    def __init__(self, output: _AssetWriter):
+        self.output = output
+        self.header = bytearray()
+        self.status: int | None = None
+
+    def check(self, size: int = 0) -> None:
+        """Keep the underlying disk and exact-size guards active during framing."""
+        self.output.check(size)
+
+    def write(self, chunk: bytes) -> int:
+        """Parse one bounded header block, then forward only a successful response body."""
+        if self.status is not None:
+            if 200 <= self.status < 300:
+                self.output.write(chunk)
+            return len(chunk)
+        self.header.extend(chunk)
+        separator = re.search(HTTP_HEADER_SEPARATOR, self.header)
+        if separator is None:
+            if len(self.header) > ASSET_HTTP_HEADER_LIMIT:
+                raise GitHubError("GitHub asset response headers exceed the bounded limit")
+            return len(chunk)
+        if separator.start() > ASSET_HTTP_HEADER_LIMIT:
+            raise GitHubError("GitHub asset response headers exceed the bounded limit")
+        status, body = _github_http_head(bytes(self.header))
+        self.status = status
+        self.header.clear()
+        if 200 <= status < 300 and body:
+            self.output.write(body)
+        return len(chunk)
+
+    def result_headers(self) -> bytes:
+        """Return a bounded status-only HTTP frame for normal response handling."""
+        if self.status is None:
+            return b""
+        return f"HTTP/2 {self.status}\r\n\r\n".encode("ascii")
 
 
 def _stream_asset(command: list[str], output: _AssetWriter, *,
-                  deadline: float | None = None) -> subprocess.CompletedProcess[bytes]:
+                  deadline: float | None = None,
+                  frame_http: bool = False) -> subprocess.CompletedProcess[bytes]:
     """Pump bounded chunks portably, including silent/stderr-heavy transfers."""
     if deadline is None:
         deadline = time.monotonic() + ASSET_DOWNLOAD_TIMEOUT
     output.check()
     if time.monotonic() >= deadline:
         raise subprocess.TimeoutExpired(command, ASSET_DOWNLOAD_TIMEOUT)
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)  # nosec B603
-    require(process.stdout is not None and process.stderr is not None, "Missing transfer pipes")
+    _require_nonreaping_wait_support()
+    launch = _launch_supervised_process(tuple(command), env=None, cwd=None, input_enabled=False)
+    process = launch.process
+    require(process.stdout is not None and process.stderr is not None,
+            "Missing supervised transfer pipes")
     events: queue.Queue[AssetStreamEvent] = queue.Queue(maxsize=2)
     stopped = threading.Event()
-    threads = [threading.Thread(target=_read_asset_pipe,
-                                args=(pipe, kind, events, stopped), daemon=True)
-               for pipe, kind in [(process.stdout, "stdout"), (process.stderr, "stderr")]]
+    threads = _start_asset_stream_readers(launch, events, stopped)
+    framed_output = _AssetHTTPStream(output) if frame_http else None
+    sink = framed_output if framed_output is not None else output
+    complete = False
     try:
         for thread in threads:
             thread.start()
-        stderr = _drain_asset_stream(events, output, command, deadline)
-        returncode = _wait_for_asset_process(process, output, command, deadline)
-        return subprocess.CompletedProcess(command, returncode, b"", stderr)
+        stderr, returncode = _drain_asset_stream(
+            events, sink, command, deadline, launch,
+        )
+        complete = True
+        if framed_output is not None and returncode == 0 and framed_output.status is None:
+            raise GitHubError(HTTP_HEADERS_MISSING)
+        stdout = framed_output.result_headers() if framed_output is not None else b""
+        return subprocess.CompletedProcess(command, returncode, stdout, stderr)
     finally:
         stopped.set()
-        try:
-            if process.poll() is None:
-                process.kill()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired as error:
-                raise GitHubError("Asset transfer process could not be reaped within five seconds") from error
-        finally:
-            for thread in threads:
-                if thread.ident is not None:
-                    thread.join(timeout=1)
-            process.stdout.close()
-            process.stderr.close()
+        _finish_asset_stream(launch, threads, complete)
 
 def json_bytes(value: object) -> bytes:
     """Encode deterministic UTF-8 JSON for manifests and request bodies."""
@@ -659,9 +884,11 @@ def _next_paginated_response(
         raise GitHubError("GitHub pagination included an unadvertised response page")
     header_start = text.rfind("\n", 0, position) + 1
     header = text[header_start:separator.end()].encode("utf-8", errors="surrogateescape")
-    has_next = _github_page_has_next(header)
     response_header = text[position:separator.end()].encode("utf-8", errors="surrogateescape")
     status, _ = _github_http_head(response_header)
+    # Link metadata is meaningful only for a successful page. In particular,
+    # malformed pagination metadata on a 5xx must not hide the retryable status.
+    has_next = _github_page_has_next(header) if 200 <= status < 300 else False
     return status, separator.end(), has_next
 
 
@@ -728,6 +955,11 @@ class GitHub:
                     or re.match(rb"HTTP/(?:1\.[01]|2(?:\.0)?) 4\d\d(?:\s|$)", error.stdout or b"")):
                 raise GitHubError("Release create timed out with a denial") from error
             raise AmbiguousCreate("Release create response timed out") from error
+        except ProcessOutputLimit as error:
+            # A POST may have committed before its response exceeded the
+            # capture bound. The caller's one-shot readback must reconcile it;
+            # the POST itself must never be replayed.
+            raise AmbiguousCreate("Release create response exceeded its capture limit") from error
         denied = (self._denied_partial_read(result.stdout or b"", result.stderr or b"")
                   or bool(re.match(rb"HTTP/(?:1\.[01]|2(?:\.0)?) 4\d\d(?:\s|$)", result.stdout or b"")))
         decode_failure = result.returncode == 1 and bool(re.search(
@@ -923,7 +1155,8 @@ class GitHub:
         )
 
     @classmethod
-    def _transient_asset_failure(cls, result: ProcessResult) -> bool:
+    def _transient_asset_failure(cls, result: ProcessResult,
+                                 http_status: int | None = None) -> bool:
         """Allow only complete, non-denial diagnostics from a failed asset GET."""
         stderr = result.stderr or b""
         # At the capture limit, a later denial may have been discarded.
@@ -934,6 +1167,8 @@ class GitHub:
                              rb"client\.timeout exceeded", stderr.lower())
                 or re.search(rb"\bhttp(?:/[0-9.]+)?[ /:]+4\d\d(?:\D|$)", stderr.lower())):
             return False
+        if http_status in {500, 502, 503, 504}:
+            return True
         return cls._transient_read_failure(result) or bool(re.fullmatch(
             rb"(?:gh: )?unexpected end of JSON input", stderr.strip()
         ))
@@ -981,38 +1216,75 @@ class GitHub:
             return None
         return self.response(result, f"GET {endpoint}", http)
 
+    @staticmethod
+    def _read_attempt_timeout(deadline: float | None, timeout: int) -> float:
+        """Bound one process attempt by the shared publication deadline."""
+        if deadline is None:
+            return timeout
+        remaining = deadline - time.monotonic()
+        require(remaining > 0, "Publication metadata deadline exceeded")
+        return min(timeout, remaining)
+
+    def _run_read_attempt(
+        self, command: list[str], endpoint: str, paginated: bool,
+        final_attempt: bool, attempt: int, deadline: float | None, timeout: int,
+    ) -> bytes | None:
+        """Run and classify one complete metadata request, or allow a retry."""
+        attempt_timeout = self._read_attempt_timeout(deadline, timeout)
+        try:
+            result = run_process(
+                [resolve_executable(command[0]), *command[1:]],
+                check=False, timeout=attempt_timeout, max_output_bytes=64 * 1024 * 1024,
+            )
+        except ProcessOutputLimit:
+            # The process runner already stopped and reaped the overflowing
+            # reader; do not retry or expose any captured response fragment.
+            raise GitHubError(f"GET {endpoint}: response exceeded output limit") from None
+        except (ProcessTimeout, subprocess.TimeoutExpired) as error:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise GitHubError(
+                    f"GET {endpoint}: publication metadata deadline exceeded"
+                ) from error
+            denied = self._denied_partial_read(
+                error.stdout or b"", error.stderr or b"", paginated
+            )
+            if denied or final_attempt:
+                raise GitHubError(
+                    f"GET {endpoint}: read timed out after {attempt + 1} attempts"
+                ) from error
+            return None
+
+        if deadline is not None and time.monotonic() >= deadline:
+            raise GitHubError(f"GET {endpoint}: publication metadata deadline exceeded")
+        return self._completed_read(result, endpoint, paginated, final_attempt)
+
+    @staticmethod
+    def _wait_for_read_retry(deadline: float | None, attempt: int) -> None:
+        """Wait for bounded retry jitter without overshooting the shared deadline."""
+        remaining = float("inf")
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            require(remaining > 0, "Publication metadata deadline exceeded")
+        # The complete previous stdout is discarded, including paginated
+        # prefixes and binary fragments. Jitter adds at most six seconds.
+        delay = random.uniform(1, 2 ** (attempt + 1))  # nosec B311
+        time.sleep(min(delay, remaining))
+
     def _read_get(self, command: list[str], endpoint: str, paginated: bool = False,
                   *, timeout: int) -> bytes:
         """Retry at most three whole reads; discard every failed response."""
         require(command[:2] == ["gh", "api"] and command.count("--method") == 1
                 and command[command.index("--method") + 1] == "GET"
                 and "--input" not in command, "Retries require a read-only GET")
+        deadline = _API_READ_DEADLINE.get()
         for attempt in range(API_READ_ATTEMPTS):
             final_attempt = attempt == API_READ_ATTEMPTS - 1
-            try:
-                result = run_process(
-                    [resolve_executable(command[0]), *command[1:]],
-                    check=False, timeout=timeout, max_output_bytes=64 * 1024 * 1024,
-                )
-            except (ProcessTimeout, subprocess.TimeoutExpired) as error:
-                if (self._denied_partial_read(error.stdout or b"", error.stderr or b"", paginated)
-                        or final_attempt):
-                    raise GitHubError(
-                        f"GET {endpoint}: read timed out after {attempt + 1} attempts"
-                    ) from error
-            except ProcessOutputLimit as error:
-                # A truncated capture cannot authenticate a whole response.
-                # Fail without retries or including untrusted captured text.
-                raise GitHubError(f"GET {endpoint}: response exceeds capture limit") from error
-            else:
-                content = self._completed_read(result, endpoint, paginated, final_attempt)
-                if content is not None:
-                    return content
-                # Drop the failed capture before sleeping or allocating the next one.
-                del result
-            # The complete previous stdout is discarded, including paginated
-            # prefixes and binary fragments. Jitter adds at most six seconds.
-            time.sleep(random.uniform(1, 2 ** (attempt + 1)))  # nosec B311
+            content = self._run_read_attempt(
+                command, endpoint, paginated, final_attempt, attempt, deadline, timeout,
+            )
+            if content is not None:
+                return content
+            self._wait_for_read_retry(deadline, attempt)
         raise AssertionError("GET retry loop must return or raise")
 
     def api(
@@ -1064,7 +1336,8 @@ class GitHub:
         endpoint = f"{self.base}/{path}"
         # Developer/CI toolchain selected by the invoking operator via PATH.
         command = [
-            "gh", "api", "--hostname", GITHUB_HOSTNAME, "--method", "GET",
+            resolve_executable("gh"), "api", "--hostname", GITHUB_HOSTNAME, "--include",
+            "--method", "GET",
             "-H", "Accept: application/octet-stream", "--", endpoint,
         ]
         deadline = time.monotonic() + ASSET_DOWNLOAD_TIMEOUT
@@ -1072,12 +1345,14 @@ class GitHub:
             for attempt in range(API_READ_ATTEMPTS):
                 if time.monotonic() >= deadline:
                     raise subprocess.TimeoutExpired(command, ASSET_DOWNLOAD_TIMEOUT)
-                result = _stream_asset(command, output, deadline=deadline)
+                result = _stream_asset(command, output, deadline=deadline, frame_http=True)
                 if time.monotonic() >= deadline:
                     raise subprocess.TimeoutExpired(command, ASSET_DOWNLOAD_TIMEOUT)
+                http = github_http_response(result.stdout) if result.stdout else None
+                status = http[0] if http is not None else None
                 if (attempt == API_READ_ATTEMPTS - 1
-                        or not self._transient_asset_failure(result)):
-                    self.response(result, f"GET {endpoint}")
+                        or not self._transient_asset_failure(result, status)):
+                    self.response(result, f"GET {endpoint}", http)
                     return
                 delay = random.uniform(1, 2 ** (attempt + 1))  # nosec B311
                 if delay >= deadline - time.monotonic():
@@ -2168,13 +2443,14 @@ def accepted_execution_run(
 
 # Execution identity is deliberately checked again on every fresh response.
 # pylint: disable-next=too-many-arguments
-def wait_for_executing_run(
+def _wait_for_executing_run_until(
     gh: GitHub,
     run_id: int,
     channel: str,
     info: JSONObject,
     sha: str,
     attempt: int,
+    deadline: float,
     gate: bool = True,
     execution_proof: list[ExecutionJobProof] | None = None,
 ) -> JSONObject:
@@ -2187,7 +2463,6 @@ def wait_for_executing_run(
     terminal/conflicting evidence fails immediately, and historical completed-RC
     validation is unchanged.
     """
-    deadline = time.monotonic() + EXECUTING_RUN_WAIT_SECONDS
     check_run_id = execution_check_run_id()
     if execution_proof is not None:
         execution_proof.clear()
@@ -2238,6 +2513,28 @@ def wait_for_executing_run(
             )
             reported_status = waiting_for
         time.sleep(min(2, remaining))
+
+
+def wait_for_executing_run(
+    gh: GitHub,
+    run_id: int,
+    channel: str,
+    info: JSONObject,
+    sha: str,
+    attempt: int,
+    gate: bool = True,
+    execution_proof: list[ExecutionJobProof] | None = None,
+) -> JSONObject:
+    """Run the exact-attempt readback under one deadline for every API GET."""
+    deadline = time.monotonic() + EXECUTING_RUN_WAIT_SECONDS
+    token = _API_READ_DEADLINE.set(deadline)
+    try:
+        return _wait_for_executing_run_until(
+            gh, run_id, channel, info, sha, attempt, deadline,
+            gate=gate, execution_proof=execution_proof,
+        )
+    finally:
+        _API_READ_DEADLINE.reset(token)
 
 
 def closed_push_cycle(gh: GitHub, base: str, kind: str) -> JSONObject | None:
@@ -2729,6 +3026,7 @@ def _publish_prepared(
     gh: GitHub, tag: str, sha: str, directory: Path, prerelease: bool, body: str,
     *, confirm_create: Callable[[CreateReadback], None] | None = None,
     confirm_publish: Callable[[], None] | None = None,
+    confirm_final_publish: Callable[[], None] | None = None,
 ) -> JSONObject:
     """Internal transaction after callers validate immutable source-bound notes.
 
@@ -2782,14 +3080,24 @@ def _publish_prepared(
             "Tag moved before publication; draft left unpublished",
         )
 
-    # Verify the tag once, run every mutable source/publisher callback, then
-    # make the final tag GET immediately before the public flip. GitHub exposes
-    # no conditional release PATCH bound to a tag SHA, so a caller must retain
-    # its narrow mutable-source window after this final tag read.
-    confirm_tag()
+    # Run full publisher/provenance validation before the final shared 12-second
+    # read deadline; it can require aggregate and paginated jobs reads. Within
+    # that deadline, recheck the tag and run the optional final confirmation
+    # callback, which may GET the exact publisher attempt, default branch and
+    # source ref before the public PATCH. GitHub has no conditional PATCH that
+    # binds those observations, so the checks and flip are not atomic.
     if confirm_publish is not None:
         confirm_publish()
-    confirm_tag()
+    deadline = time.monotonic() + FINAL_PUBLICATION_READ_TIMEOUT
+    deadline_token = _API_READ_DEADLINE.set(deadline)
+    try:
+        confirm_tag()
+        if confirm_final_publish is not None:
+            confirm_final_publish()
+        require(time.monotonic() < deadline,
+                "Final publication checks exceeded deadline; draft left unpublished")
+    finally:
+        _API_READ_DEADLINE.reset(deadline_token)
     result = cast(
         JSONObject,
         gh.api(
@@ -3415,6 +3723,8 @@ def _begin_promotion_publication(
 ) -> None:
     """Recheck allocation ordering and record the protected publication start."""
     if not manifest.get("version_plan"):
+        if confirm_before_write is not None:
+            confirm_before_write()
         return
     plan = cast(JSONObject, manifest["version_plan"])
     _verify_promotion_order(gh, manifest)
@@ -3457,7 +3767,7 @@ def promote(args: argparse.Namespace) -> JSONObject:
     )
 
     def confirm_active_publisher() -> None:
-        """Recheck the exact publisher attempt before ledger and public flip."""
+        """Run full publisher and execution provenance checks before publication."""
         raw_current = gh.api(
             f"actions/runs/{current_id}/attempts/{publisher_attempt}"
         )
@@ -3472,6 +3782,10 @@ def promote(args: argparse.Namespace) -> JSONObject:
             require(latest.get("status") == "in_progress"
                     and latest.get("conclusion") is None,
                     "Publisher aggregate is no longer in progress")
+            latest_attempt = gh.api(
+                f"actions/runs/{current_id}/attempts/{publisher_attempt}"
+            )
+            require_active_attempt(latest_attempt, latest)
             return
         require(len(execution_proof) == 1
                 and execution_proof[0].check_run_id == check_run_id,
@@ -3479,6 +3793,20 @@ def promote(args: argparse.Namespace) -> JSONObject:
         observed = current_execution_job(gh, current, check_run_id)
         require(observed == execution_proof[0],
                 "Current publisher execution proof is stale or changed")
+        # The exact attempt can finish while the paginated jobs inventory is
+        # being read. Re-read it after that inventory so a stale in-progress
+        # job record cannot authorize the protected state write.
+        latest_raw = gh.api(
+            f"actions/runs/{current_id}/attempts/{publisher_attempt}"
+        )
+        require_active_attempt(latest_raw, current)
+
+    def confirm_final_publisher_attempt() -> None:
+        """Re-read only the exact publisher attempt at the final write boundary."""
+        latest = gh.api(
+            f"actions/runs/{current_id}/attempts/{publisher_attempt}"
+        )
+        require_active_attempt(latest, initial_publisher_run)
 
     require_reviewers(gh)
     initial, ref, candidate_release, release_assets, raw, manifest = (
@@ -3532,6 +3860,7 @@ def promote(args: argparse.Namespace) -> JSONObject:
             False,
             body,
             confirm_publish=confirm_active_publisher,
+            confirm_final_publish=confirm_final_publisher_attempt,
         )
     return {"tag": tag, "release_url": release["html_url"]}
 

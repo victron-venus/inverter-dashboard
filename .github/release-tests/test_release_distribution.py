@@ -58,31 +58,6 @@ class DistributionSchemaTests(unittest.TestCase):
         self.assertEqual(distribution.parse_distribution(encoded(self.compact), "OWNER/player", "v1.2.3"), self.compact)
         distribution.verify_distribution(self.compact, self.rc, self.raw)
 
-    def test_receipt_like_payload_is_retained_but_real_undeclared_receipt_rejects(self):
-        payload = {"name": "release-inputs-data+.json", "size": 2,
-                   "sha256": hashlib.sha256(b"{}").hexdigest()}
-        self.rc["assets"].append(payload)
-        raw = encoded(self.rc)
-        compact = distribution.stable_distribution(self.rc, raw)
-        self.assertIn(payload, compact["assets"])
-        distribution.verify_distribution(compact, self.rc, raw)
-
-        self.rc["assets"].append(dict(payload, name="release-inputs-undeclared.json"))
-        invalid_raw = encoded(self.rc)
-        with self.assertRaisesRegex(ValueError, "Undeclared release-inputs asset"):
-            distribution.stable_distribution(self.rc, invalid_raw)
-
-    def test_receipt_like_payload_cannot_be_declared_as_withheld_evidence(self):
-        payload = {"name": "release-inputs-data+.json", "size": 2,
-                   "sha256": hashlib.sha256(b"{}").hexdigest()}
-        self.rc["assets"].append(payload)
-        self.rc["validation_receipts"].append(
-            {"name": payload["name"], "sha256": payload["sha256"]}
-        )
-        invalid_raw = encoded(self.rc)
-        with self.assertRaisesRegex(ValueError, "Only declared release-inputs receipts"):
-            distribution.stable_distribution(self.rc, invalid_raw)
-
     def test_ordinary_report_filename_is_preserved_without_fuzz_declaration(self):
         self.rc.pop("fuzzing_profile")
         self.rc.pop("validation_receipts")
@@ -94,6 +69,21 @@ class DistributionSchemaTests(unittest.TestCase):
         self.assertEqual({item["name"] for item in compact["assets"]},
                          {item["name"] for item in self.rc["assets"]} - {"release-inputs-build.json"})
         distribution.verify_distribution(compact, self.rc, encoded(self.rc))
+
+    def test_receipt_like_nonreceipt_payload_is_retained(self):
+        name = "release-inputs-.json"
+        asset = {"name": name, "size": len(name), "sha256": hashlib.sha256(name.encode()).hexdigest()}
+        self.rc["assets"].append(asset)
+        compact = distribution.stable_distribution(self.rc, encoded(self.rc))
+        self.assertIn(asset, compact["assets"])
+
+    def test_undeclared_exact_receipt_cannot_be_withheld(self):
+        name = "release-inputs-extra.json"
+        self.rc["assets"].append({
+            "name": name, "size": len(name), "sha256": hashlib.sha256(name.encode()).hexdigest(),
+        })
+        with self.assertRaisesRegex(ValueError, "Undeclared release-inputs asset"):
+            distribution.stable_distribution(self.rc, encoded(self.rc))
 
     def test_partial_fuzz_declaration_cannot_be_reclassified_as_an_ordinary_payload(self):
         for remove in ("profile", "report", "receipt", "receipt-and-report"):

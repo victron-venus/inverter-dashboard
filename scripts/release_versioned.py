@@ -293,6 +293,8 @@ def _read_verified_rc(
             if item["name"] == rc.MANIFEST:
                 continue
             payload = directory / (cast(str, item["name"]) if retained else "payload")
+            # The shared supervisor resolves gh and bounds post-status cleanup.
+            # Its ProcessCleanupError stays fatal; retrying could mask live work.
             identity = rc.download_asset(
                 gh, item["id"], payload,
                 expected=cast(rc.AssetIdentity, {
@@ -559,6 +561,61 @@ def published_plan_snapshot(
     return ref, release, assets
 
 
+def _read_scheduled_manifest_before_snapshot(
+    gh: rc.GitHub, tag: str,
+) -> tuple[bytes, int, int]:
+    """Read the digestless manifest by its inventoried immutable asset ID."""
+    # A digestless manifest has to be read on both sides of the checked asset
+    # inventory. Discover its immutable asset ID first, then capture the
+    # authoritative tag/source/asset snapshot after the first body read.
+    release_before = cast(dict[str, object], gh.api(f"releases/tags/{tag}"))
+    release_id_before = rc.positive(release_before.get("id"), "release ID")
+    assets_before = gh.pages(f"releases/{release_id_before}/assets")
+    manifests_before = [asset for asset in assets_before if asset.get("name") == rc.MANIFEST]
+    rc.require(
+        len(manifests_before) == 1
+        and manifests_before[0].get("state") == "uploaded"
+        and type(manifests_before[0].get("size")) is int
+        and 0 < cast(int, manifests_before[0]["size"]) <= 2_000_000,
+        "Qualified manifest inventory is invalid",
+    )
+    manifest_asset_id = rc.positive(manifests_before[0].get("id"), "manifest ID")
+    manifest_size = cast(int, manifests_before[0]["size"])
+    raw = gh.binary(f"releases/assets/{manifest_asset_id}")
+    rc.require(len(raw) == manifest_size, "Qualified manifest size changed during read")
+    return raw, manifest_asset_id, manifest_size
+
+
+def _validate_scheduled_reuse_run(
+    gh: rc.GitHub,
+    info: dict[str, object],
+    snapshot: dict[str, object],
+    plan: dict[str, object],
+    source_run_id: int,
+    attempt: int,
+) -> None:
+    """Bind retained bytes to the exact completed source run and successful gates."""
+    source_run = cast(dict[str, object], gh.api(f"actions/runs/{source_run_id}"))
+    rc.validate_validation_run(
+        gh, source_run, cast(dict[str, object], snapshot["data"]), cast(str, plan["channel"])
+    )
+    rc.require(source_run.get("id") == source_run_id, "Qualified run ID mismatch")
+    rc.validate_run(
+        gh, source_run, info, cast(str, plan["source_sha"]), attempt,
+        completed=True, gate=False,
+    )
+    jobs = gh.pages(f"actions/runs/{source_run_id}/attempts/{attempt}/jobs", "jobs")
+    for names in (("Release gate",), ("CI gate", "checks / CI gate")):
+        gates = [job for job in jobs if job.get("name") in names]
+        rc.require(
+            len(gates) == 1
+            and gates[0].get("status") == "completed"
+            and gates[0].get("conclusion") == "success"
+            and gates[0].get("head_sha") == cast(str, plan["source_sha"]),
+            "Qualified run has no successful CI and Release gates",
+        )
+
+
 # Keep all evidence comparisons together at this read-only reuse boundary.
 # pylint: disable-next=too-many-locals,too-many-arguments,too-many-positional-arguments
 def verify_scheduled_reuse(
@@ -570,6 +627,8 @@ def verify_scheduled_reuse(
     tag: str,
 ) -> None:
     """Require retained immutable evidence and matching published asset metadata."""
+    raw, manifest_asset_id, manifest_size = _read_scheduled_manifest_before_snapshot(gh, tag)
+
     initial = published_plan_snapshot(
         gh, tag, cast(str, plan["source_sha"]), tag != f"v{plan['base_version']}"
     )
@@ -577,13 +636,33 @@ def verify_scheduled_reuse(
     inventory = {asset["name"]: asset for asset in initial[2]}
     asset = inventory[rc.MANIFEST]
     rc.require(cast(int, asset["size"]) <= 2_000_000, "Qualified manifest is too large")
-    raw = gh.binary(f"releases/assets/{rc.positive(asset['id'], 'manifest ID')}")
+    rc.require(
+        rc.positive(asset["id"], "manifest ID") == manifest_asset_id
+        and asset["size"] == manifest_size,
+        "Qualified manifest asset changed during inventory read",
+    )
+    manifest_identity: rc.AssetIdentity = {"size": len(raw), "sha256": rc.digest(raw)}
+    with tempfile.TemporaryDirectory(prefix="scheduled-manifest-readback-") as temporary:
+        manifest_path = Path(temporary) / rc.MANIFEST
+        observed_manifest = rc.download_asset(
+            gh, manifest_asset_id, manifest_path,
+            expected=manifest_identity,
+            budget=rc.DownloadBudget(manifest_identity["size"]),
+        )
+        rc.require(
+            observed_manifest == manifest_identity and manifest_path.read_bytes() == raw,
+            "Qualified manifest changed from its pre-snapshot bytes",
+        )
     manifest = rc.parse_json(raw, "qualified manifest")
     if isinstance(manifest, dict) and type(manifest.get("schema")) is int and manifest["schema"] == 2:
         candidate, _, _ = read_verified_distribution(gh, tag, raw, info)
         rc.require(candidate["version_plan"] == plan and candidate["source_policy"] == snapshot
                    and candidate["run_id"] == source_run_id,
                    "Compact stable differs from its qualified RC plan")
+        _validate_scheduled_reuse_run(
+            gh, info, snapshot, plan, source_run_id,
+            rc.positive(candidate.get("run_attempt"), "qualified run attempt"),
+        )
         return
     rc.require(
         isinstance(manifest, dict)
@@ -622,29 +701,8 @@ def verify_scheduled_reuse(
         ),
         "Qualified asset metadata mismatch",
     )
-    source_run = cast(dict[str, object], gh.api(f"actions/runs/{source_run_id}"))
-    rc.validate_validation_run(gh, source_run, cast(dict[str, object], snapshot["data"]), cast(str, plan["channel"]))
-    rc.require(source_run.get("id") == source_run_id, "Qualified run ID mismatch")
     attempt = rc.positive(manifest.get("run_attempt"), "qualified run attempt")
-    rc.validate_run(
-        gh,
-        source_run,
-        info,
-        cast(str, plan["source_sha"]),
-        attempt,
-        completed=True,
-        gate=False,
-    )
-    jobs = gh.pages(f"actions/runs/{source_run_id}/attempts/{attempt}/jobs", "jobs")
-    for names in (("Release gate",), ("CI gate", "checks / CI gate")):
-        gates = [job for job in jobs if job.get("name") in names]
-        rc.require(
-            len(gates) == 1
-            and gates[0].get("status") == "completed"
-            and gates[0].get("conclusion") == "success"
-            and gates[0].get("head_sha") == cast(str, plan["source_sha"]),
-            "Qualified run has no successful CI and Release gates",
-        )
+    _validate_scheduled_reuse_run(gh, info, snapshot, plan, source_run_id, attempt)
     rc.verify_evidence(gh, manifest, raw)
     undigested_payloads = [
         (name, entry) for name, entry in declarations.items()
@@ -662,6 +720,9 @@ def verify_scheduled_reuse(
                 )
                 rc.require(downloaded_identity == {key: entry[key] for key in ("size", "sha256")},
                            "Undigested qualified payload differs from its manifest")
+    # Evidence and payload reads can take long enough for a new workflow attempt
+    # to start. Recheck regardless of asset digest metadata before accepting reuse.
+    _validate_scheduled_reuse_run(gh, info, snapshot, plan, source_run_id, attempt)
     current = published_plan_snapshot(
         gh, tag, cast(str, plan["source_sha"]), tag != f"v{plan['base_version']}"
     )
@@ -1071,9 +1132,23 @@ def publish_versioned(args: argparse.Namespace) -> dict[str, object]:
             ), "Release gate is no longer ready before publication")
 
         def confirm_before_publish() -> None:
+            # This full validation runs before _publish_prepared's final tag
+            # read; it may inspect publisher jobs and automatic source state.
             confirm_publisher_execution()
             if automatic:
                 confirm_automatic_source()
+
+        def confirm_final_publisher_attempt() -> None:
+            # The final boundary shares a short deadline with the tag GET, so
+            # keep this to one exact attempt read without aggregate/jobs calls.
+            # The release-control caller invokes it immediately after the last
+            # tag GET and before its protected public PATCH.
+            # The shared confirm_publish contract separates this last-attempt
+            # recheck from the full pre-tag provenance callback above.
+            current = gh.api(
+                f"actions/runs/{run['id']}/attempts/{run['run_attempt']}"
+            )
+            rc.require_active_attempt(current, run)
 
         # Execution admission may be minutes old after downloads and signatures.
         # Recheck immediately before the first persistent ledger mutation.
@@ -1091,6 +1166,7 @@ def publish_versioned(args: argparse.Namespace) -> dict[str, object]:
             body,
             confirm_create=confirm_create,
             confirm_publish=confirm_before_publish,
+            confirm_final_publish=confirm_final_publisher_attempt,
         )
     return {
         "status": "published",

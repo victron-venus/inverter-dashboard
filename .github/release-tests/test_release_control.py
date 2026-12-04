@@ -17,10 +17,12 @@ import io
 import json
 import os
 import sys
+import struct
 
 # Subprocess calls below use argument vectors with shell=False.
 import subprocess  # nosec B404
 import tempfile
+import types
 import unittest
 import weakref
 import zipfile
@@ -34,6 +36,7 @@ from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
+async_process_module = importlib.import_module("async_process")
 SPEC = importlib.util.spec_from_file_location("release_control", ROOT / "scripts/release_control.py")
 rc = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(rc)
@@ -48,6 +51,34 @@ def setUpModule():
 
 def tearDownModule():
     _resolver_patch.stop()
+
+
+def asset_process_recorders(events):
+    """Record supervisor observe→signal→reap ordering around the real process."""
+    real_popen = rc.subprocess.Popen
+    real_waitid = rc.os.waitid
+    real_killpg = rc.os.killpg
+
+    def recording_popen(*args, **kwargs):
+        process = real_popen(*args, **kwargs)
+        wait = process.wait
+
+        def recording_wait(*wait_args, **wait_kwargs):
+            events.append("reap")
+            return wait(*wait_args, **wait_kwargs)
+
+        process.wait = recording_wait
+        return process
+
+    def observing_waitid(*args):
+        events.append("observe")
+        return real_waitid(*args)
+
+    def recording_killpg(*args):
+        events.append("killpg")
+        return real_killpg(*args)
+
+    return recording_popen, observing_waitid, recording_killpg
 
 
 # These fixtures model the original unsigned publication contract. Consumers may
@@ -94,6 +125,46 @@ class MetadataReadRetryTests(unittest.TestCase):
             self.assertEqual(command[-2:], ["--", f"repos/{REPO}/{path}"])
             return subprocess.CompletedProcess(command, 1, self.response(status).stdout, message)
         return run
+
+    def assert_read_output_limit_is_redacted_and_not_retried(self, callback):
+        gh = rc.GitHub(REPO)
+        with (
+            patch.object(rc, "run_process", side_effect=rc.ProcessOutputLimit("private captured bytes")) as run,
+            patch.object(rc.time, "sleep") as sleep,
+            self.assertRaisesRegex(rc.GitHubError, "response exceeded output limit") as caught,
+        ):
+            callback(gh)
+        run.assert_called_once()
+        sleep.assert_not_called()
+        self.assertNotIn("private captured bytes", str(caught.exception))
+        self.assertTrue(caught.exception.__suppress_context__)
+
+    def test_output_limited_api_read_becomes_redacted_nonretryable_github_error(self):
+        self.assert_read_output_limit_is_redacted_and_not_retried(
+            lambda gh: gh.api("releases/7")
+        )
+
+    def test_output_limited_pages_read_becomes_redacted_nonretryable_github_error(self):
+        self.assert_read_output_limit_is_redacted_and_not_retried(
+            lambda gh: gh.pages("releases")
+        )
+
+    def test_output_limited_binary_read_becomes_redacted_nonretryable_github_error(self):
+        self.assert_read_output_limit_is_redacted_and_not_retried(
+            lambda gh: gh.binary("releases/assets/7")
+        )
+
+    def test_cli_reports_redacted_bounded_read_failure(self):
+        stderr = io.StringIO()
+        with (
+            patch.object(rc, "run_process", side_effect=rc.ProcessOutputLimit("private captured bytes")) as run,
+            patch.object(rc.sys, "stderr", stderr),
+        ):
+            result = rc.main(["next", "--repo", REPO, "--channel", "beta", "--version", "1.2.3"])
+        self.assertEqual(result, 1)
+        run.assert_called_once()
+        self.assertIn("response exceeded output limit", stderr.getvalue())
+        self.assertNotIn("private captured bytes", stderr.getvalue())
 
     def test_transient_read_retries_and_discards_partial_pages(self):
         for status, error_format in product((500, 502, 503, 504), self.ERROR_FORMATS):
@@ -392,6 +463,7 @@ class WholeReadRecoveryTests(unittest.TestCase):
                     self.assertEqual(sleep.call_count, 1)
                     self.assertEqual(run.call_args_list[0], run.call_args_list[1])
 
+
     def test_timed_out_first_header_denials_still_veto_retry(self):
         for newline, status, complete_header in product(
             (b"\n", b"\r\n"), (401, 403, 404, 429), (False, True),
@@ -551,6 +623,85 @@ class WholeReadRecoveryTests(unittest.TestCase):
             self.assertEqual(self.gh.pages("releases"), [{"id": 2}])
             self.assertEqual(run.call_count, 2)
 
+    def test_malformed_link_on_later_503_page_does_not_hide_retryable_status(self):
+        first = http_response(
+            stdout=b'[{"id":1}]',
+            link=b'<https://api.github.com/repos/example/project/releases?per_page=100&page=2>; rel="next"',
+        )
+        failed_page = http_response(503, stdout=b'{"message":"try again"}', link=b"not a link")
+        partial = subprocess.CompletedProcess(
+            [], 1, first.stdout + b"\n" + failed_page.stdout,
+            b"gh: Server Error (HTTP 503)",
+        )
+        with (
+            patch.object(rc, "run_process", side_effect=[partial, http_response(stdout=b'[{"id":2}]')]) as run,
+            patch.object(rc.time, "sleep"),
+        ):
+            self.assertEqual(self.gh.pages("releases"), [{"id": 2}])
+        self.assertEqual(run.call_count, 2)
+
+    def test_execution_deadline_caps_each_metadata_get_timeout(self):
+        gh = rc.GitHub(REPO)
+        now = rc.time.monotonic()
+        token = rc._API_READ_DEADLINE.set(now + 4)
+        try:
+            with (
+                patch.object(rc.time, "monotonic", return_value=now),
+                patch.object(rc, "run_process", side_effect=[
+                    http_response(503), http_response(stdout=b'{"id":7}'),
+                ]) as run,
+                patch.object(rc.time, "sleep"),
+            ):
+                self.assertEqual(gh.api("releases/7"), {"id": 7})
+            timeouts = [call.kwargs["timeout"] for call in run.call_args_list]
+            self.assertEqual(len(timeouts), 2)
+            for timeout in timeouts:
+                self.assertAlmostEqual(timeout, 4)
+        finally:
+            rc._API_READ_DEADLINE.reset(token)
+
+    def test_retry_jitter_is_capped_by_remaining_execution_deadline(self):
+        gh = rc.GitHub(REPO)
+        now = rc.time.monotonic()
+        token = rc._API_READ_DEADLINE.set(now + 1.5)
+        try:
+            with (
+                patch.object(rc.time, "monotonic", return_value=now),
+                patch.object(rc, "run_process", side_effect=[
+                    http_response(503), http_response(stdout=b'{"id":7}'),
+                ]) as run,
+                patch.object(rc.random, "uniform", return_value=2),
+                patch.object(rc.time, "sleep") as sleep,
+            ):
+                self.assertEqual(gh.api("releases/7"), {"id": 7})
+            timeouts = [call.kwargs["timeout"] for call in run.call_args_list]
+            self.assertEqual(len(timeouts), 2)
+            for timeout in timeouts:
+                self.assertAlmostEqual(timeout, 1.5)
+            sleep.assert_called_once()
+            self.assertAlmostEqual(sleep.call_args.args[0], 1.5)
+        finally:
+            rc._API_READ_DEADLINE.reset(token)
+
+    def test_expired_execution_deadline_prevents_another_get_or_retry(self):
+        gh = rc.GitHub(REPO)
+        token = rc._API_READ_DEADLINE.set(rc.time.monotonic() - 1)
+        try:
+            with patch.object(rc, "run_process") as run, self.assertRaisesRegex(
+                rc.ReleaseError, "metadata deadline exceeded",
+            ):
+                gh.api("releases/7")
+            run.assert_not_called()
+        finally:
+            rc._API_READ_DEADLINE.reset(token)
+
+    def test_create_response_output_limit_is_reconciliable_ambiguity(self):
+        gh = rc.GitHub(REPO)
+        with patch.object(rc, "run_process", side_effect=rc.ProcessOutputLimit("too large")) as post:
+            with self.assertRaises(rc.AmbiguousCreate):
+                gh.create_release_once({"tag_name": RC_TAG})
+        post.assert_called_once()
+
     def test_paginated_response_must_reach_advertised_terminal_page(self):
         first = http_response(
             stdout=b'[{"id":1}]',
@@ -580,6 +731,422 @@ class WholeReadRecoveryTests(unittest.TestCase):
             with self.assertRaisesRegex(rc.GitHubError, "unadvertised response page"):
                 rc.GitHub(REPO).pages("releases")
 
+
+
+class AssetStreamCleanupTests(unittest.TestCase):
+    """Ensure a timed-out streaming helper cannot leave pipe-holding descendants."""
+
+    class _Pipe:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    class _Process:
+        pid = 12345
+
+        def __init__(self):
+            self.stdout = AssetStreamCleanupTests._Pipe()
+            self.stderr = AssetStreamCleanupTests._Pipe()
+            self.wait_timeouts = []
+
+        def wait(self, timeout=None):
+            self.wait_timeouts.append(timeout)
+            return 0
+
+    class _Thread:
+        def __init__(self, *args, **kwargs):
+            self.ident = None
+
+        def start(self):
+            self.ident = 1
+
+        def join(self, timeout=None):
+            return None
+
+    class _Output:
+        def check(self):
+            return None
+
+    def drain_status_events(self, statuses, eof=True):
+        events = rc.queue.Queue()
+        for frame in statuses:
+            events.put(("status", frame))
+        events.put(("stdout", None))
+        events.put(("stderr", None))
+        if eof:
+            events.put(("status", None))
+
+        class Output:
+            def __init__(self):
+                self.data = bytearray()
+
+            def check(self):
+                return None
+
+            def write(self, value):
+                self.data.extend(value)
+
+        output = Output()
+        launch = types.SimpleNamespace(process=object(), control_fd=-1)
+        with (
+            patch.object(rc, "_kill_owned_process", return_value=None),
+            patch.object(rc, "_close_asset_supervisor_control"),
+        ):
+            result = rc._drain_asset_stream(
+                events, output, ["gh"], rc.time.monotonic() + 5, launch,
+            )
+        return result, output.data
+
+    def test_asset_status_frame_accumulates_fragmented_reads(self):
+        frame = struct.pack("!4sBi", b"IVSP", 1, 7)
+        result, _output = self.drain_status_events((frame[:3], frame[3:]))
+        self.assertEqual(result, (b"", 7))
+
+    def test_asset_status_frame_rejects_oversized_duplicate_and_truncated(self):
+        frame = struct.pack("!4sBi", b"IVSP", 1, 0)
+        for label, chunks, expected in (
+            ("oversized", (frame + b"x",), "oversized status frame"),
+            ("duplicate", (frame, frame), "duplicate status"),
+            ("truncated", (frame[:4],), "without a complete status frame"),
+        ):
+            with self.subTest(label=label), self.assertRaisesRegex(rc.GitHubError, expected):
+                self.drain_status_events(chunks)
+
+    def test_asset_deadline_is_decided_before_reaping_observed_leader(self):
+        class Output:
+            def check(self):
+                return None
+
+        class Process:
+            wait_called = False
+
+            def wait(self, timeout=None):
+                self.wait_called = True
+                return 0
+
+        process = Process()
+        output = Output()
+        command = ["gh"]
+        with (
+            patch.object(rc, "_process_has_exited", return_value=True) as observe,
+            patch.object(rc.time, "monotonic", side_effect=(0, 2)),
+        ):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                rc._wait_for_asset_process(process, output, command, deadline=1)
+        observe.assert_called_once_with(process)
+        self.assertFalse(process.wait_called, "deadline-crossing decision reaped the leader")
+
+    @unittest.skipUnless(os.name == "posix", "process stream groups require POSIX")
+    def test_waitid_capability_is_checked_before_asset_process_launch(self):
+        with tempfile.TemporaryDirectory(prefix="release-stream-capability-") as temp:
+            destination = Path(temp) / "asset.bin"
+            with destination.open("w+b") as output_file:
+                writer = rc._AssetWriter(
+                    output_file, destination,
+                    {"size": 0, "sha256": hashlib.sha256(b"").hexdigest()},
+                    rc.DownloadBudget(0),
+                )
+                with (
+                    patch.object(rc, "_require_nonreaping_wait_support", side_effect=NotImplementedError),
+                    patch.object(rc.subprocess, "Popen") as popen,
+                ):
+                    with self.assertRaises(NotImplementedError):
+                        rc._stream_asset([sys.executable, "-c", "pass"], writer)
+                popen.assert_not_called()
+
+    @unittest.skipUnless(os.name == "posix", "process stream groups require POSIX")
+    def test_asset_supervisor_kills_group_before_reaping_wrapper(self):
+        with tempfile.TemporaryDirectory(prefix="release-stream-order-") as temp:
+            destination = Path(temp) / "asset.bin"
+            events = []
+            recording_popen, observing_waitid, recording_killpg = asset_process_recorders(events)
+            with destination.open("w+b") as output_file:
+                writer = rc._AssetWriter(
+                    output_file, destination,
+                    {"size": 7, "sha256": hashlib.sha256(b"payload").hexdigest()},
+                    rc.DownloadBudget(7),
+                )
+                with (
+                    patch.object(rc.subprocess, "Popen", side_effect=recording_popen),
+                    patch.object(rc.os, "waitid", side_effect=observing_waitid),
+                    patch.object(rc.os, "killpg", side_effect=recording_killpg),
+                ):
+                    result = rc._stream_asset(
+                        [sys.executable, "-c", "import sys;sys.stdout.buffer.write(b'payload')"],
+                        writer, deadline=rc.time.monotonic() + 5,
+                    )
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(destination.read_bytes(), b"payload")
+            self.assertEqual(events, ["observe", "killpg", "reap"])
+
+    def test_exited_owned_leader_is_not_killed_after_group_permission_error(self):
+        class Process:
+            pid = 12345
+
+            def kill(self):
+                raise AssertionError("an exited leader must not be signaled by PID")
+
+        process = Process()
+        denied = PermissionError("test permission denial")
+        with (
+            patch.object(rc.os, "waitid", return_value=object()),
+            patch.object(rc.os, "killpg", side_effect=denied),
+        ):
+            self.assertIs(rc._terminate_asset_process_group(process), denied)
+
+    @unittest.skipUnless(os.name == "posix", "process stream groups require POSIX")
+    def test_group_signal_permission_error_kills_owned_leader_then_reaps(self):
+        with tempfile.TemporaryDirectory(prefix="release-stream-permission-") as temp:
+            destination = Path(temp) / "asset.bin"
+            command = [sys.executable, "-c", "import time; time.sleep(30)"]
+            events = []
+            processes = []
+            real_popen = rc.subprocess.Popen
+            real_waitid = rc.os.waitid
+
+            def recording_popen(*args, **kwargs):
+                process = real_popen(*args, **kwargs)
+                processes.append(process)
+                kill = process.kill
+                wait = process.wait
+
+                def recording_kill():
+                    events.append("leader-kill")
+                    return kill()
+
+                def recording_wait(*wait_args, **wait_kwargs):
+                    events.append("reap")
+                    return wait(*wait_args, **wait_kwargs)
+
+                process.kill = recording_kill
+                process.wait = recording_wait
+                return process
+
+            def observing_waitid(*args):
+                events.append("observe")
+                return real_waitid(*args)
+
+            def denied_killpg(*_args):
+                events.append("killpg-denied")
+                raise PermissionError("test permission denial")
+
+            with destination.open("w+b") as output_file:
+                writer = rc._AssetWriter(
+                    output_file, destination,
+                    {"size": 100, "sha256": "0" * 64}, rc.DownloadBudget(100),
+                )
+                with (
+                    patch.object(rc.subprocess, "Popen", side_effect=recording_popen),
+                    patch.object(rc.os, "waitid", side_effect=observing_waitid),
+                    patch.object(rc.os, "killpg", side_effect=denied_killpg),
+                    self.assertRaisesRegex(rc.GitHubError, "descendants may still be running"),
+                ):
+                    rc._stream_asset(command, writer, deadline=rc.time.monotonic() + 0.1)
+
+            self.assertEqual(events, [
+                "observe", "killpg-denied", "observe", "leader-kill", "reap",
+            ])
+            self.assertEqual(len(processes), 1)
+            self.assertIsNotNone(processes[0].returncode, "leader was not reaped")
+
+    def test_group_signal_permission_error_for_exited_leader_still_reaps(self):
+        class Pipe:
+            def close(self):
+                return None
+
+        class Process:
+            pid = 12345
+            stdout = Pipe()
+            stderr = Pipe()
+            returncode = None
+
+            def __init__(self):
+                self.wait_timeouts = []
+
+            def kill(self):
+                raise AssertionError("an exited leader must not be signaled by PID")
+
+            def wait(self, timeout=None):
+                self.wait_timeouts.append(timeout)
+                self.returncode = 0
+                return self.returncode
+
+        class Thread:
+            def __init__(self, *args, **kwargs):
+                self.ident = None
+
+            def start(self):
+                self.ident = 1
+
+            def join(self, timeout=None):
+                return None
+
+        class Output:
+            def check(self):
+                return None
+
+        process = Process()
+        launch = types.SimpleNamespace(
+            process=process, status_stream=Pipe(), control_fd=-1,
+        )
+        denied = PermissionError("test permission denial")
+        with (
+            patch.object(rc, "_require_nonreaping_wait_support"),
+            patch.object(rc, "_launch_supervised_process", return_value=launch),
+            patch.object(rc.threading, "Thread", Thread),
+            patch.object(rc, "_drain_asset_stream", side_effect=RuntimeError("stream failed")),
+            patch.object(rc, "_process_has_exited", return_value=True),
+            patch.object(rc.os, "killpg", side_effect=denied),
+            self.assertRaisesRegex(rc.GitHubError, "descendants may still be running") as raised,
+        ):
+            rc._stream_asset(["gh"], Output(), deadline=rc.time.monotonic() + 1)
+
+        self.assertEqual(process.wait_timeouts, [rc.CLEANUP_TIMEOUT_SECONDS])
+        self.assertEqual(process.returncode, 0, "the leader was not reaped")
+        self.assertIs(raised.exception.__cause__, denied, "original signal failure was obscured")
+
+    @unittest.skipUnless(os.name == "posix", "stream process groups require POSIX")
+    def test_inherited_pipe_cleanup_uses_short_post_status_deadline(self):
+        with tempfile.TemporaryDirectory(prefix="release-stream-inherited-pipe-") as temp:
+            root = Path(temp)
+            destination = root / "asset.bin"
+            child_pid = root / "escaped-child.pid"
+            child_code = (
+                "import os,pathlib,time; os.setsid(); "
+                f"pathlib.Path({str(child_pid)!r}).write_text(str(os.getpid())); "
+                "time.sleep(30)"
+            )
+            script = (
+                "import os,subprocess,sys,time\n"
+                f"subprocess.Popen([sys.executable,'-c',{child_code!r}])\n"
+                f"ready={str(child_pid)!r}\n"
+                "deadline=time.monotonic()+2\n"
+                "while not os.path.exists(ready) and time.monotonic()<deadline:\n"
+                " time.sleep(0.01)\n"
+            )
+            command = [sys.executable, "-c", script]
+            started = rc.time.monotonic()
+            with destination.open("w+b", buffering=0) as output_file:
+                writer = rc._AssetWriter(
+                    output_file, destination,
+                    {"size": 0, "sha256": hashlib.sha256(b"").hexdigest()},
+                    rc.DownloadBudget(0),
+                )
+                with (
+                    patch.object(rc, "CLEANUP_TIMEOUT_SECONDS", 0.2),
+                    self.assertRaisesRegex(
+                        rc.ProcessCleanupError,
+                        "inherited pipes did not reach EOF before cleanup deadline",
+                    ),
+                ):
+                    rc._stream_asset(command, writer, deadline=started + 10)
+            elapsed = rc.time.monotonic() - started
+            self.assertTrue(child_pid.exists(), "target did not create the escaped child")
+            self.assertLess(elapsed, 5, "cleanup waited for the transfer deadline")
+            try:
+                os.kill(int(child_pid.read_text()), rc.signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    @unittest.skipUnless(os.name == "posix", "stream process groups require POSIX")
+    def test_supervisor_control_fd_closes_if_group_termination_raises(self):
+        process = self._Process()
+        status_pipe = self._Pipe()
+        launch = types.SimpleNamespace(
+            process=process, status_stream=status_pipe, control_fd=1234,
+        )
+        termination_error = OSError("group signaling failed")
+        with (
+            patch.object(rc, "_require_nonreaping_wait_support"),
+            patch.object(rc, "_launch_supervised_process", return_value=launch),
+            patch.object(rc.threading, "Thread", self._Thread),
+            patch.object(rc, "_drain_asset_stream", side_effect=RuntimeError("stream failed")),
+            patch.object(rc, "_terminate_asset_process_group", side_effect=termination_error),
+            patch.object(rc.os, "close") as close_fd,
+            self.assertRaisesRegex(OSError, "group signaling failed"),
+        ):
+            rc._stream_asset(["/usr/bin/gh"], self._Output(), deadline=rc.time.monotonic() + 1)
+
+        close_fd.assert_called_once_with(1234)
+        self.assertEqual(launch.control_fd, -1)
+        self.assertTrue(process.stdout.closed)
+        self.assertTrue(process.stderr.closed)
+        self.assertTrue(status_pipe.closed)
+
+    @unittest.skipUnless(os.name == "posix", "stream process groups require POSIX")
+    def test_status_signal_denial_is_not_retried_during_teardown(self):
+        process = self._Process()
+        launch = types.SimpleNamespace(
+            process=process, status_stream=self._Pipe(), control_fd=1234,
+        )
+        denied = PermissionError("group signal denied")
+        frame = struct.pack("!4sBi", b"IVSP", 1, 0)
+
+        def fail_while_accepting_status(*_args):
+            rc._accept_asset_status(frame, bytearray(), None, launch)
+
+        with (
+            patch.object(rc, "_require_nonreaping_wait_support"),
+            patch.object(rc, "_launch_supervised_process", return_value=launch),
+            patch.object(rc.threading, "Thread", self._Thread),
+            patch.object(rc, "_drain_asset_stream", side_effect=fail_while_accepting_status),
+            patch.object(rc, "_kill_owned_process", return_value=denied) as signal_group,
+            patch.object(rc, "_terminate_asset_process_group") as fallback_signal,
+            patch.object(rc.os, "close") as close_fd,
+            self.assertRaisesRegex(rc.GitHubError, "termination failed; descendants may still be running") as raised,
+        ):
+            rc._stream_asset(["/usr/bin/gh"], self._Output(), deadline=rc.time.monotonic() + 1)
+
+        signal_group.assert_called_once_with(process)
+        fallback_signal.assert_not_called()
+        self.assertEqual(process.wait_timeouts, [rc.CLEANUP_TIMEOUT_SECONDS])
+        self.assertEqual(launch.control_fd, -1)
+        close_fd.assert_called_once_with(1234)
+        self.assertIs(raised.exception.__cause__, denied)
+
+    @unittest.skipUnless(os.name == "posix", "stream process groups require POSIX")
+    def test_timeout_kills_process_group_when_descendants_hold_or_close_pipes(self):
+        cases = (
+            (
+                "descendant inherits pipes",
+                "import subprocess,sys,time; "
+                "subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)']); "
+                "time.sleep(30)",
+            ),
+            (
+                "descendant closes parent pipes",
+                "import os,subprocess,sys,time; "
+                "subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)'], "
+                "stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); "
+                "os.close(1); os.close(2); time.sleep(30)",
+            ),
+        )
+        for name, script in cases:
+            with self.subTest(scenario=name), tempfile.TemporaryDirectory(prefix="release-stream-") as temp:
+                destination = Path(temp) / "asset.bin"
+                command = [sys.executable, "-c", script]
+                events = []
+                recording_popen, observing_waitid, recording_killpg = asset_process_recorders(events)
+                with destination.open("w+b") as output_file:
+                    writer = rc._AssetWriter(
+                        output_file, destination, {"size": 100, "sha256": "0" * 64},
+                        rc.DownloadBudget(100),
+                    )
+                    deadline = rc.time.monotonic() + 0.3
+                    with (
+                        patch.object(rc.subprocess, "Popen", side_effect=recording_popen),
+                        patch.object(rc.os, "waitid", side_effect=observing_waitid),
+                        patch.object(rc.os, "killpg", side_effect=recording_killpg) as kill_group,
+                        self.assertRaises(subprocess.TimeoutExpired),
+                    ):
+                        rc._stream_asset(command, writer, deadline=deadline)
+                kill_group.assert_called_once()
+                self.assertEqual(kill_group.call_args.args[1], rc.signal.SIGKILL)
+                kill_index = events.index("killpg")
+                self.assertIn("observe", events[:kill_index])
+                self.assertEqual(events[kill_index + 1:], ["reap"])
 
 
 class JobPaginationTests(unittest.TestCase):
@@ -1071,7 +1638,8 @@ class ReleaseControlTests(unittest.TestCase):
     def test_promotion_waits_for_fresh_active_run_and_keeps_rc_bytes(self):
         """A stale post-approval status delays, rather than bypasses, promotion."""
         original_api = self.gh.api
-        statuses = iter(("waiting", "queued", "in_progress", "in_progress", "in_progress"))
+        statuses = iter(("waiting", "queued", "in_progress", "in_progress",
+                         "in_progress", "in_progress"))
 
         def delayed(path, method="GET", body=None):
             value = original_api(path, method, body)
@@ -1131,7 +1699,83 @@ class ReleaseControlTests(unittest.TestCase):
             result = rc.promote(self.args)
 
         self.assertEqual(result["tag"], "v1.2.3")
-        self.assertEqual(len(observations), 2)  # Admission and before public flip.
+        self.assertEqual(len(observations), 3)  # Admission, full recheck and final attempt read.
+
+    def test_terminal_attempt_after_jobs_inventory_blocks_first_protected_write(self):
+        """A terminal attempt after stale jobs readback cannot authorize a tag write."""
+        publisher = self.active_publisher_job()
+        pages = self.gh.pages
+        api = self.gh.api
+        events = []
+        job_reads = 0
+
+        def observe_api(path, method="GET", body=None):
+            if path == "actions/runs/99/attempts/1":
+                events.append("attempt")
+            return api(path, method, body)
+
+        def finish_during_inventory(path, field=None):
+            nonlocal job_reads
+            if path == "actions/runs/99/attempts/1/jobs":
+                job_reads += 1
+                events.append("jobs")
+                result = [deepcopy(publisher)]
+                if job_reads == 2:
+                    # The returned paginated inventory is stale: it still says
+                    # in_progress although this exact attempt just terminated.
+                    self.gh.runs[99].update(
+                        status="completed", conclusion="cancelled",
+                    )
+                return result
+            return pages(path, field)
+
+        with (
+            patch.dict(os.environ, {
+                "RELEASE_EXECUTION_CHECK_RUN_ID": "800",
+                "RUNNER_NAME": "runner-example",
+                "GITHUB_JOB": "stable-publisher-job",
+            }),
+            patch.object(self.gh, "api", side_effect=observe_api),
+            patch.object(self.gh, "pages", side_effect=finish_during_inventory),
+            self.assertRaisesRegex(rc.ReleaseError, "Execution attempt is not active"),
+        ):
+            rc.promote(self.args)
+
+        self.assertEqual(job_reads, 2)  # Admission, then pre-write revalidation.
+        self.assertEqual(events[-3:], ["attempt", "jobs", "attempt"])
+        self.assertEqual(self.gh.writes, [])
+
+    def test_terminal_attempt_after_aggregate_read_blocks_first_protected_write(self):
+        """Legacy execution context re-reads the exact attempt after its aggregate."""
+        api = self.gh.api
+        aggregate_reads = 0
+        events = []
+
+        def finish_after_aggregate(path, method="GET", body=None):
+            nonlocal aggregate_reads
+            result = api(path, method, body)
+            if path == "actions/runs/99/attempts/1":
+                events.append("attempt")
+            elif path == "actions/runs/99":
+                aggregate_reads += 1
+                events.append("aggregate")
+                if aggregate_reads == 2:
+                    # The aggregate response was active when read, but the
+                    # exact publisher attempt terminates before the next read.
+                    self.gh.runs[99].update(
+                        status="completed", conclusion="cancelled",
+                    )
+            return result
+
+        with (
+            patch.object(self.gh, "api", side_effect=finish_after_aggregate),
+            self.assertRaisesRegex(rc.ReleaseError, "Execution attempt is not active"),
+        ):
+            rc.promote(self.args)
+
+        self.assertEqual(aggregate_reads, 2)  # Admission then pre-write check.
+        self.assertEqual(events[-3:], ["attempt", "aggregate", "attempt"])
+        self.assertEqual(self.gh.writes, [])
 
     def test_cancel_during_final_promotion_order_read_prevents_ledger_put(self):
         """Publisher cancellation after order reads is checked before ledger CAS."""
@@ -1180,6 +1824,15 @@ class ReleaseControlTests(unittest.TestCase):
         self.assertEqual(events, ["order-read-1", "order-read-2", "publisher-completed"])
         self.assertEqual(len(gh.ledger_writes), before_writes)
 
+    def test_legacy_promotion_confirms_active_publisher_before_publication(self):
+        """Legacy manifests still validate the publisher before creating release state."""
+        confirmed = []
+        rc._begin_promotion_publication(
+            self.gh, {"version_plan": None}, 100,
+            lambda: confirmed.append("active"),
+        )
+        self.assertEqual(confirmed, ["active"])
+
     def test_promotion_rechecks_publisher_before_public_release_patch(self):
         """A publisher cancelled after draft upload leaves the release unpublished."""
         original_api = self.gh.api
@@ -1191,7 +1844,7 @@ class ReleaseControlTests(unittest.TestCase):
             nonlocal attempt_reads
             if path == "actions/runs/99/attempts/1":
                 attempt_reads += 1
-                status = "in_progress" if attempt_reads == 1 else "completed"
+                status = "completed" if attempt_reads >= 5 else "in_progress"
                 conclusion = None if status == "in_progress" else "cancelled"
                 current = original_api(path, method, body)
                 current.update(status=status, conclusion=conclusion)
@@ -1216,7 +1869,7 @@ class ReleaseControlTests(unittest.TestCase):
             with self.assertRaisesRegex(rc.ReleaseError, "not active"):
                 rc.promote(self.args)
 
-        self.assertGreaterEqual(attempt_reads, 2)
+        self.assertGreaterEqual(attempt_reads, 3)
         stable = next(item for item in self.gh.releases.values()
                       if item["tag_name"] == "v1.2.3")
         self.assertTrue(stable["draft"])
@@ -1998,6 +2651,80 @@ class TransportTests(unittest.TestCase):
             gh.api("releases/10", "PATCH", {"draft": False})
         self.assertEqual(command.call_count, len(paths) + 2)
 
+    @unittest.skipUnless(os.name == "posix", "the supervised asset downloader requires POSIX")
+    def test_download_asset_resolves_and_runs_real_gh_from_path(self):
+        payload = b"integration asset bytes"
+        with tempfile.TemporaryDirectory(prefix="release-fake-gh-") as temp:
+            root = Path(temp)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            gh_path = fake_bin / "gh"
+            argv_path = root / "argv.json"
+            gh_path.write_text(
+                f"#!{sys.executable}\n"
+                "import json,pathlib,sys\n"
+                f"pathlib.Path({str(argv_path)!r}).write_text(json.dumps(sys.argv[1:]))\n"
+                f"sys.stdout.buffer.write(b'HTTP/2 200 OK\\r\\nContent-Type: application/octet-stream\\r\\n\\r\\n' + {payload!r})\n"
+            )
+            gh_path.chmod(0o755)
+            destination = root / "asset.bin"
+            expected = {
+                "size": len(payload),
+                "sha256": hashlib.sha256(payload).hexdigest(),
+            }
+            with (
+                patch.dict(os.environ, {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}),
+                patch.object(rc, "resolve_executable", async_process_module.resolve_executable),
+            ):
+                with destination.open("w+b", buffering=0) as output_file:
+                    writer = rc._AssetWriter(
+                        output_file, destination, expected, rc.DownloadBudget(len(payload)),
+                    )
+                    rc.GitHub(REPO).download_asset("releases/assets/42", writer)
+                    self.assertEqual(writer.identity(), expected)
+
+            self.assertEqual(destination.read_bytes(), payload)
+            self.assertEqual(
+                json.loads(argv_path.read_text()),
+                [
+                    "api", "--hostname", rc.GITHUB_HOSTNAME, "--include", "--method", "GET",
+                    "-H", "Accept: application/octet-stream", "--",
+                    f"repos/{REPO}/releases/assets/42",
+                ],
+            )
+
+    @unittest.skipUnless(os.name == "posix", "the supervised asset downloader requires POSIX")
+    def test_download_asset_real_gh_timeout_is_not_retried(self):
+        with tempfile.TemporaryDirectory(prefix="release-fake-gh-timeout-") as temp:
+            root = Path(temp)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            calls = root / "calls"
+            gh_path = fake_bin / "gh"
+            gh_path.write_text(
+                f"#!{sys.executable}\n"
+                "import pathlib,time\n"
+                f"with pathlib.Path({str(calls)!r}).open('a') as stream: stream.write('call\\n')\n"
+                "time.sleep(30)\n"
+            )
+            gh_path.chmod(0o755)
+            destination = root / "asset.bin"
+            payload = b"expected asset"
+            with (
+                patch.dict(os.environ, {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}),
+                patch.object(rc, "resolve_executable", async_process_module.resolve_executable),
+                patch.object(rc, "ASSET_DOWNLOAD_TIMEOUT", 1.5),
+            ):
+                with destination.open("w+b", buffering=0) as output_file:
+                    writer = rc._AssetWriter(
+                        output_file, destination,
+                        {"size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()},
+                        rc.DownloadBudget(len(payload)),
+                    )
+                    with self.assertRaisesRegex(rc.GitHubError, "asset download exceeded"):
+                        rc.GitHub(REPO).download_asset("releases/assets/42", writer)
+            self.assertEqual(calls.read_text().splitlines(), ["call"])
+
     def test_upload_rejects_tags_labels_symlinks_and_unstaged_paths(self):
         """Only a regular asset in the private staging directory can reach gh."""
         gh = rc.GitHub(REPO)
@@ -2561,11 +3288,11 @@ class TransportTests(unittest.TestCase):
             gh = rc.GitHub(REPO)
             with (
                 patch.object(rc, "download_asset", side_effect=mutate_during_download),
-                self.assertRaisesRegex(rc.ReleaseError, "changed during upload readback"),
             ):
-                rc.verify_uploaded_asset(
-                    gh, item, asset, budget=rc.DownloadBudget(21), expected=expected,
-                )
+                with self.assertRaisesRegex(rc.ReleaseError, "changed during upload readback"):
+                    rc.verify_uploaded_asset(
+                        gh, item, asset, budget=rc.DownloadBudget(21), expected=expected,
+                    )
 
     def test_reconciliation_local_io_error_is_redacted_and_never_retries(self):
         with tempfile.TemporaryDirectory(prefix="release-versioned-") as temp:
@@ -3110,9 +3837,9 @@ class ExecutingRunStatusTests(unittest.TestCase):
             with (
                 self.subTest(snapshot=snapshot),
                 patch.object(self.gh, "pages", return_value=snapshot),
-                self.assertRaises(rc.ReleaseError),
             ):
-                rc.validate_run(self.gh, run(), self.gh.info, SHA, 1, completed=True)
+                with self.assertRaises(rc.ReleaseError):
+                    rc.validate_run(self.gh, run(), self.gh.info, SHA, 1, completed=True)
         self.sleep.assert_not_called()
 
     def test_duplicate_gate_on_later_page_is_not_a_propagation_delay(self):
@@ -4065,7 +4792,90 @@ class CheckRunExecutionTests(unittest.TestCase):
 
 
 class PublishBoundaryOrderingTests(unittest.TestCase):
-    def test_publish_confirmation_runs_after_final_tag_read_and_before_patch(self):
+    def test_final_exact_publisher_read_after_tag_blocks_patch_if_terminal(self):
+        """A publisher ending during the final tag GET blocks the public PATCH."""
+        events = []
+        deadlines = []
+
+        class Client:
+            repo = REPO
+            tag_sha = SHA
+            tag_reads = 0
+            publisher_status = "in_progress"
+
+            def api(self, path, method="GET", body=None):
+                events.append((path, method))
+                if path == "git/refs" and method == "POST":
+                    return {"ref": "refs/tags/v1.2.3"}
+                if path == "releases" and method == "POST":
+                    return {"id": 20, "tag_name": "v1.2.3", "draft": True}
+                if path == "git/ref/tags/v1.2.3":
+                    self.tag_reads += 1
+                    if self.tag_reads == 1:
+                        self.publisher_status = "completed"
+                    deadlines.append(rc._API_READ_DEADLINE.get())
+                    return {"ref": "refs/tags/v1.2.3",
+                            "object": {"type": "commit", "sha": self.tag_sha}}
+                if path == "actions/runs/99/attempts/1":
+                    deadlines.append(rc._API_READ_DEADLINE.get())
+                    conclusion = None if self.publisher_status == "in_progress" else "cancelled"
+                    return {"id": 99, "run_attempt": 1, "head_sha": SHA,
+                            "path": rc.WORKFLOW, "event": "workflow_dispatch",
+                            "status": self.publisher_status, "conclusion": conclusion}
+                if path == "releases/20" and method == "PATCH":
+                    return {"id": 20, "tag_name": "v1.2.3", "draft": False,
+                            "prerelease": True,
+                            "html_url": "https://example.invalid/release"}
+                raise AssertionError(f"Unexpected API call {method} {path}")
+
+            def upload(self, *_args, **_kwargs):
+                events.append(("upload", "POST"))
+
+            def pages(self, path, *_args, **_kwargs):
+                events.append((path, "GET"))
+                return [{"name": "package.bin"}]
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            (directory / "package.bin").write_bytes(b"package")
+
+            def confirm_publish():
+                events.append(("full-publisher-validation", "GET"))
+                client.pages("actions/runs/99/attempts/1/jobs")
+
+            def confirm_final_publish():
+                events.append(("confirm-publisher-attempt", "GET"))
+                current = client.api("actions/runs/99/attempts/1")
+                rc.require_active_attempt(current, current)
+
+            client = Client()
+            with (
+                patch.object(rc, "verify_required_signatures"),
+                patch.object(rc, "reject_restricted_assets"),
+                patch.object(rc, "ensure_absent"),
+                patch.object(rc, "check_workflow_publication"),
+                patch.object(rc, "verify_uploaded_asset"),
+                self.assertRaisesRegex(rc.ReleaseError, "Execution attempt is not active"),
+            ):
+                rc._publish_prepared(
+                    client, "v1.2.3", SHA, directory, True, "notes",
+                    confirm_publish=confirm_publish,
+                    confirm_final_publish=confirm_final_publish,
+                )
+
+        self.assertEqual(events[-5:], [
+            ("full-publisher-validation", "GET"),
+            ("actions/runs/99/attempts/1/jobs", "GET"),
+            ("git/ref/tags/v1.2.3", "GET"),
+            ("confirm-publisher-attempt", "GET"),
+            ("actions/runs/99/attempts/1", "GET"),
+        ])
+        self.assertEqual(len(deadlines), 2)
+        self.assertIsInstance(deadlines[0], float)
+        self.assertEqual(deadlines[0], deadlines[1])
+        self.assertFalse(any(event == ("releases/20", "PATCH") for event in events))
+
+    def test_full_publish_confirmation_precedes_final_tag_and_move_blocks_patch(self):
         events = []
 
         class Client:
@@ -4095,12 +4905,14 @@ class PublishBoundaryOrderingTests(unittest.TestCase):
             (directory / "package.bin").write_bytes(b"package")
 
             def confirm_publish():
-                events.append(("confirm", "READ"))
-                self.assertIn(("git/ref/tags/v1.2.3", "GET"), events)
+                events.append(("full-confirm", "READ"))
                 self.assertNotIn(("releases/20", "PATCH"), events)
-                # The tag can move while source/publisher checks are running.
-                # A final tag read must catch it before the public PATCH.
+                # The tag can move while source/publisher checks are running;
+                # the tag read after this full callback must catch it.
                 client.tag_sha = "b" * 40
+
+            def confirm_final_publish():
+                events.append(("exact-attempt-confirm", "READ"))
 
             client = Client()
             with (
@@ -4114,8 +4926,13 @@ class PublishBoundaryOrderingTests(unittest.TestCase):
                 rc._publish_prepared(
                     client, "v1.2.3", SHA, directory, True, "notes",
                     confirm_publish=confirm_publish,
+                    confirm_final_publish=confirm_final_publish,
                 )
-        self.assertEqual(events[-1], ("git/ref/tags/v1.2.3", "GET"))
+        self.assertEqual(events[-2:], [
+            ("full-confirm", "READ"),
+            ("git/ref/tags/v1.2.3", "GET"),
+        ])
+        self.assertNotIn(("exact-attempt-confirm", "READ"), events)
         self.assertNotIn(("releases/20", "PATCH"), events)
 
 

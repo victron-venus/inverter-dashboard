@@ -46,7 +46,7 @@ jobs:
             executable: inverter-dashboard.exe
     steps:
       - name: Harden the runner
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
       - name: Checkout
@@ -66,7 +66,7 @@ jobs:
       - name: Verify committed release version
         run: python3 scripts/check-release-version.py "$RELEASE_VERSION" "$RELEASE_CHANNEL"
       - name: Set up uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: 0.13.4
       - name: Install locked dependencies
@@ -98,7 +98,7 @@ jobs:
       oci-artifact-id: ${{ steps.release-container.outputs.artifact-id }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -133,11 +133,9 @@ jobs:
           provenance: mode=max
           cache-from: type=gha
           cache-to: type=gha,mode=max
-          labels: 'org.opencontainers.image.version=${{ steps.image-version.outputs.version }}
-
+          labels: |
+            org.opencontainers.image.version=${{ steps.image-version.outputs.version }}
             org.opencontainers.image.revision=${{ steps.image-version.outputs.revision }}
-
-            '
       - name: Verify and stage versioned release assets
         shell: bash
         env:
@@ -231,7 +229,7 @@ jobs:
     permissions:
       contents: read
       actions: read
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/typescript-ci.yml@25921c3b2677f7de2de683636d252a7a5145e496
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/typescript-ci.yml@452673b420ad500c9876975e7d99900dda660140
     with:
       node-version: '22'
       run-node-ci: false
@@ -242,6 +240,7 @@ jobs:
       browser-release-channel: ${{ inputs.channel }}
       browser-extended: ${{ inputs.channel == 'rc' }}
       browser-evidence-prefix: browser-release
+      browser-evidence-upload-retry: true
       browser-prepare-command: |
         PYTHON=python3
         if ! "$PYTHON" -c 'import sys; assert sys.version_info >= (3, 12)' 2>/dev/null; then PYTHON=python; fi
