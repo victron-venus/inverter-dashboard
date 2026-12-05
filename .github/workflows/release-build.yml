@@ -229,7 +229,7 @@ jobs:
     permissions:
       contents: read
       actions: read
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/typescript-ci.yml@452673b420ad500c9876975e7d99900dda660140
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/typescript-ci.yml@f482ec0d39807db73de4b3913b3ccc5f855f47d3
     with:
       node-version: '22'
       run-node-ci: false
