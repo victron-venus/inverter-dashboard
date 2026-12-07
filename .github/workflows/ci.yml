@@ -62,7 +62,7 @@ jobs:
         run: node --test scripts/browser-scenarios-contract.test.cjs scripts/pwa_acceptance.test.cjs scripts/packaged_browser_contract.test.cjs
   browser-compatibility:
     name: Embedded frontend browser acceptance
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/typescript-ci.yml@53886319e9b76f38db26e6257d19c4f3a7c7547b # main
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/typescript-ci.yml@74bffa9272cdead992a32463b72c5befb412cd96 # main
     permissions:
       contents: read
     with:
