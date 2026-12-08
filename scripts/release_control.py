@@ -148,6 +148,15 @@ HTTP_HEADERS_MISSING = "GitHub response headers are missing or truncated"
 ASSET_DIGEST_PREFIX = "sha256:"
 STAGED_ASSET_CHANGED_DURING_RECONCILIATION = "Staged asset changed during upload reconciliation"
 COMPACT_SIGNING_UNSUPPORTED = "Compact distribution does not support full-inventory release signing"
+RELEASE_ID_LABEL = "release ID"
+RUN_ID_LABEL = "run ID"
+REQUEST_MODES = {
+    "json": [],
+    # Canonical JSON framing prevents a malformed page body from spoofing
+    # the next --include HTTP header when a later request fails.
+    "pages": ["--paginate", "--jq", "tojson"],
+    "asset": ["-H", "Accept: application/octet-stream"],
+}
 
 
 class ReleaseError(RuntimeError):
@@ -227,59 +236,75 @@ class CreateReadback:
         page = 1
         while True:
             values, header = self.get(f"{path}?per_page=100&page={page}")
-            require(isinstance(values, list) and len(values) <= 100, "Invalid create inventory page")
-            values = cast(list[object], values)
-            for value in values:
-                require(isinstance(value, dict), "Invalid create inventory record")
-                value = cast(JSONObject, value)
-                identity = positive(value.get("id"), "inventory ID")
-                require(identity not in seen, "Duplicate create inventory ID")
-                seen.add(identity)
-                records.append(value)
-            links = [line.split(b":", 1)[1].strip() for line in header.splitlines()
-                     if line.lower().startswith(b"link:")]
-            require(len(links) <= 1, "Duplicate pagination header")
-            next_pages = []
-            if links:
-                for link in links[0].decode("ascii").split(","):
-                    match = re.fullmatch(r'\s*<([^<>]+)>;\s*rel="(next|prev|first|last)"\s*', link)
-                    require(match is not None, "Invalid create pagination link")
-                    if match and match[2] == "next":
-                        target = urlsplit(match[1])
-                        require(target.scheme == "https" and target.netloc == "api.github.com"
-                                and not target.fragment
-                                and parse_qs(target.query, strict_parsing=True, keep_blank_values=True)
-                                == {"per_page": ["100"], "page": [str(page + 1)]},
-                                "Unexpected create pagination target")
-                        named = re.fullmatch(r"/repos/([^/]+/[^/]+)/" + re.escape(path), target.path)
-                        named_matches = (named is not None and REPO_RE.fullmatch(named[1])
-                                         and named[1].casefold() == self.repo.casefold())
-                        if not named_matches:
-                            numeric = re.fullmatch(
-                                r"/repositories/([1-9][0-9]*)/" + re.escape(path), target.path
-                            )
-                            require(numeric is not None, "Unexpected create pagination path")
-                            if self.repository_id is None:
-                                info = self.json("")
-                                require(isinstance(info, dict), "Invalid readback repository metadata")
-                                info = cast(JSONObject, info)
-                                name, identity = info.get("full_name"), info.get("id")
-                                require(isinstance(name, str) and bool(REPO_RE.fullmatch(name))
-                                        and name.casefold() == self.repo.casefold()
-                                        and type(identity) is int and identity > 0,
-                                        "Create readback repository identity changed")
-                                self.repository_id = cast(int, identity)
-                            require(numeric is not None and int(numeric[1]) == self.repository_id,
-                                    "Create pagination repository ID changed")
-                        next_pages.append(page + 1)
+            page_values = self._inventory_records(values, records, seen)
+            next_pages = self._next_page_numbers(header, path, page)
             require(len(next_pages) <= 1, "Duplicate next-page link")
-            if not next_pages:
-                if len(values) < 100:
-                    return records
-                # A full page without Link is not proof of EOF. Probe the next
-                # explicit page within the same request/time/byte limits.
-            require(bool(values), "Empty create inventory page has a successor")
+            if not next_pages and len(page_values) < 100:
+                return records
+            # A full page without Link is not proof of EOF. Probe the next
+            # explicit page within the same request/time/byte limits.
+            require(bool(page_values), "Empty create inventory page has a successor")
             page += 1
+
+    @staticmethod
+    def _inventory_records(
+        values: object, records: list[JSONObject], seen: set[int],
+    ) -> list[object]:
+        """Validate one inventory page and reject duplicate record identities."""
+        require(isinstance(values, list) and len(values) <= 100, "Invalid create inventory page")
+        page_values = cast(list[object], values)
+        for value in page_values:
+            require(isinstance(value, dict), "Invalid create inventory record")
+            value = cast(JSONObject, value)
+            identity = positive(value.get("id"), "inventory ID")
+            require(identity not in seen, "Duplicate create inventory ID")
+            seen.add(identity)
+            records.append(value)
+        return page_values
+
+    def _next_page_numbers(self, header: bytes, path: str, page: int) -> list[int]:
+        """Return the single validated successor, or none when the header is absent."""
+        links = [line.split(b":", 1)[1].strip() for line in header.splitlines()
+                 if line.lower().startswith(b"link:")]
+        require(len(links) <= 1, "Duplicate pagination header")
+        if not links:
+            return []
+        next_pages = []
+        for link in links[0].decode("ascii").split(","):
+            match = re.fullmatch(r'\s*<([^<>]+)>;\s*rel="(next|prev|first|last)"\s*', link)
+            require(match is not None, "Invalid create pagination link")
+            if match[2] == "next":
+                self._require_next_target(match[1], path, page)
+                next_pages.append(page + 1)
+        return next_pages
+
+    def _require_next_target(self, url: str, path: str, page: int) -> None:
+        """Accept only this repository's exact next page over HTTPS."""
+        target = urlsplit(url)
+        require(target.scheme == "https" and target.netloc == "api.github.com"
+                and not target.fragment
+                and parse_qs(target.query, strict_parsing=True, keep_blank_values=True)
+                == {"per_page": ["100"], "page": [str(page + 1)]},
+                "Unexpected create pagination target")
+        named = re.fullmatch(r"/repos/([^/]+/[^/]+)/" + re.escape(path), target.path)
+        named_matches = (named is not None and REPO_RE.fullmatch(named[1])
+                         and named[1].casefold() == self.repo.casefold())
+        if named_matches:
+            return
+        numeric = re.fullmatch(r"/repositories/([1-9][0-9]*)/" + re.escape(path), target.path)
+        require(numeric is not None, "Unexpected create pagination path")
+        if self.repository_id is None:
+            info = self.json("")
+            require(isinstance(info, dict), "Invalid readback repository metadata")
+            info = cast(JSONObject, info)
+            name, identity = info.get("full_name"), info.get("id")
+            require(isinstance(name, str) and bool(REPO_RE.fullmatch(name))
+                    and name.casefold() == self.repo.casefold()
+                    and type(identity) is int and identity > 0,
+                    "Create readback repository identity changed")
+            self.repository_id = cast(int, identity)
+        require(int(numeric[1]) == self.repository_id,
+                "Create pagination repository ID changed")
 
 
 def require(condition: object, message: str) -> None:
@@ -945,14 +970,24 @@ class GitHub:
         """Versioned create only: retain typed ambiguity, never replay the POST."""
         command = ["gh", "api", "--hostname", GITHUB_HOSTNAME, "--include",
                    "--method", "POST", "--input", "-", "--", f"{self.base}/releases"]
+        result = self._run_create(command, body)
+        denied = self._create_denial(result.stdout or b"", result.stderr or b"")
+        transport = self._transient_read_failure(result) or self._lost_json_decode(result)
+        status, raw = self._create_response(result, denied, transport)
+        self._require_create_accepted(result, status, denied, transport)
+        release = self._create_release_body(raw)
+        require(isinstance(release, dict), "Invalid release create response")
+        return cast(JSONObject, release)
+
+    def _run_create(self, command: list[str], body: JSONObject) -> ProcessResult:
+        """Run the single versioned POST; loss keeps its typed ambiguity."""
         try:
-            result = run_process(
+            return run_process(
                 [resolve_executable(command[0]), *command[1:]], input=json_bytes(body),
                 check=False, timeout=120, max_output_bytes=64 * 1024 * 1024,
             )
         except (ProcessTimeout, subprocess.TimeoutExpired) as error:
-            if (self._denied_partial_read(error.stdout or b"", error.stderr or b"")
-                    or re.match(rb"HTTP/(?:1\.[01]|2(?:\.0)?) 4\d\d(?:\s|$)", error.stdout or b"")):
+            if self._create_denial(error.stdout or b"", error.stderr or b""):
                 raise GitHubError("Release create timed out with a denial") from error
             raise AmbiguousCreate("Release create response timed out") from error
         except ProcessOutputLimit as error:
@@ -960,32 +995,50 @@ class GitHub:
             # capture bound. The caller's one-shot readback must reconcile it;
             # the POST itself must never be replayed.
             raise AmbiguousCreate("Release create response exceeded its capture limit") from error
-        denied = (self._denied_partial_read(result.stdout or b"", result.stderr or b"")
-                  or bool(re.match(rb"HTTP/(?:1\.[01]|2(?:\.0)?) 4\d\d(?:\s|$)", result.stdout or b"")))
-        decode_failure = result.returncode == 1 and bool(re.search(
+
+    def _create_denial(self, stdout: bytes, stderr: bytes) -> bool:
+        """Only complete diagnostics or a status line may prove an explicit denial."""
+        return self._denied_partial_read(stdout, stderr) or bool(
+            re.match(rb"HTTP/(?:1\.[01]|2(?:\.0)?) 4\d\d(?:\s|$)", stdout))
+
+    @staticmethod
+    def _lost_json_decode(result: ProcessResult) -> bool:
+        """A CLI decode failure marks a truncated body, not a semantic refusal."""
+        return result.returncode == 1 and bool(re.search(
             rb"(?:^|:\s*)unexpected end of JSON input\s*$", result.stderr or b""))
-        transport = self._transient_read_failure(result) or decode_failure
+
+    def _create_response(
+        self, result: ProcessResult, denied: bool, transport: bool,
+    ) -> tuple[int, bytes]:
+        """Reject lost framing unless transport loss permits one-shot reconciliation."""
         try:
-            status, raw = github_http_response(result.stdout or b"")
+            return github_http_response(result.stdout or b"")
         except GitHubError as error:
             if transport and not denied:
                 raise AmbiguousCreate("Release create response framing was lost") from error
             raise GitHubError("Release create response framing failed") from error
+
+    @staticmethod
+    def _require_create_accepted(
+        result: ProcessResult, status: int, denied: bool, transport: bool,
+    ) -> None:
+        """Accept only an explicit 201; denials and 5xx/2xx transport loss stay typed."""
         if denied or 400 <= status < 500:
             raise GitHubError("Release create was rejected")
         if (status in {500, 502, 503, 504} and result.returncode in {0, 1}) or (
                 200 <= status < 300 and transport):
             raise AmbiguousCreate(f"Release create outcome is ambiguous (HTTP {status})")
         require(result.returncode == 0 and status == 201, "Unexpected release create outcome")
+
+    @staticmethod
+    def _create_release_body(raw: bytes) -> object:
+        """Duplicate keys and semantic failures are not response-loss permission."""
         try:
-            release = parse_json(raw, "release create")
+            return parse_json(raw, "release create")
         except ReleaseError as error:
-            # Duplicate keys/semantic failures are not response-loss permission.
             if isinstance(error.__cause__, (json.JSONDecodeError, UnicodeDecodeError)):
                 raise AmbiguousCreate("Release create response JSON was lost") from error
             raise
-        require(isinstance(release, dict), "Invalid release create response")
-        return cast(JSONObject, release)
 
     def verify_publication_permissions(self) -> None:
         """Fail before writes unless a classic token can publish historical workflows.
@@ -1072,6 +1125,25 @@ class GitHub:
         mode: str = "json",
     ) -> bytes:
         """Call only allowed REST routes with fixed flags and one positional endpoint."""
+        self._require_api_request(path, method, body)
+        endpoint = self._request_endpoint(path, method, mode)
+        command = [
+            "gh", "api", "--hostname", GITHUB_HOSTNAME, "--include",
+            "--method", method, *REQUEST_MODES[mode],
+            *(["--input", "-"] if body is not None else []),
+            "--", endpoint,
+        ]
+        # Retry whole GET responses only. Streamed payloads retain their separate
+        # cumulative byte/disk budget; publication writes are never replayed.
+        if method == "GET":
+            if mode == "asset" or path.endswith("/zip"):
+                return self._read_get(command, endpoint, timeout=API_BINARY_READ_TIMEOUT)
+            return self._metadata_read(command, endpoint, mode == "pages")
+        return self._write_request(command, method, endpoint, body)
+
+    @staticmethod
+    def _require_api_request(path: str, method: str, body: JSONObject | None) -> None:
+        """Reject any route, traversal or body that this client never sends."""
         require(method in API_PATHS, "Unsupported API method")
         require(
             any(re.fullmatch(pattern, path, re.ASCII) for pattern in API_PATHS[method]),
@@ -1086,47 +1158,32 @@ class GitHub:
             or (method in {"POST", "PATCH", "PUT"} and isinstance(body, dict)),
             "API body does not match its method",
         )
-        if method == "PUT":
-            body = cast(JSONObject, body)
-            require(
-                body.get("branch") == "release-version-state"
-                and set(body) <= {"branch", "content", "message", "sha"},
-                "Ledger writes must target the dedicated state branch",
-            )
-        modes = {
-            "json": [],
-            # Canonical JSON framing prevents a malformed page body from spoofing
-            # the next --include HTTP header when a later request fails.
-            "pages": ["--paginate", "--jq", "tojson"],
-            "asset": ["-H", "Accept: application/octet-stream"],
-        }
+        if method != "PUT":
+            return
         require(
-            mode in modes and (mode == "json" or method == "GET"), "Invalid API mode"
+            isinstance(body, dict)
+            and body.get("branch") == "release-version-state"
+            and set(body) <= {"branch", "content", "message", "sha"},
+            "Ledger writes must target the dedicated state branch",
+        )
+
+    def _request_endpoint(self, path: str, method: str, mode: str) -> str:
+        """Resolve the endpoint, appending the explicit page size for page reads."""
+        require(
+            mode in REQUEST_MODES and (mode == "json" or method == "GET"), "Invalid API mode"
         )
         endpoint = f"{self.base}/{path}".rstrip("/")
-        if mode == "pages":
-            # Large job pages can fail for partially rerun reusable workflows.
-            # Keep --paginate so smaller responses retain the full inventory.
-            page_size = 20 if path.endswith("/jobs") else 100
-            endpoint += ("&" if "?" in endpoint else "?") + f"per_page={page_size}"
-        method_args = {
-            "GET": ["--method", "GET"],
-            "POST": ["--method", "POST"],
-            "PATCH": ["--method", "PATCH"],
-            "PUT": ["--method", "PUT"],
-        }[method]
-        command = [
-            "gh", "api", "--hostname", GITHUB_HOSTNAME, "--include",
-            *method_args, *modes[mode],
-            *(["--input", "-"] if body is not None else []),
-            "--", endpoint,
-        ]
-        # Retry whole GET responses only. Streamed payloads retain their separate
-        # cumulative byte/disk budget; publication writes are never replayed.
-        if method == "GET":
-            if mode == "asset" or path.endswith("/zip"):
-                return self._read_get(command, endpoint, timeout=API_BINARY_READ_TIMEOUT)
-            return self._metadata_read(command, endpoint, mode == "pages")
+        if mode != "pages":
+            return endpoint
+        # Large job pages can fail for partially rerun reusable workflows.
+        # Keep --paginate so smaller responses retain the full inventory.
+        page_size = 20 if path.endswith("/jobs") else 100
+        return endpoint + ("&" if "?" in endpoint else "?") + f"per_page={page_size}"
+
+    def _write_request(
+        self, command: list[str], method: str, endpoint: str, body: JSONObject | None,
+    ) -> bytes:
+        """Send one write call; a failed publication write is never replayed."""
         # Developer/CI toolchain selected by the invoking operator via PATH.
         result = run_process(
             [resolve_executable(command[0]), *command[1:]],
@@ -1203,8 +1260,9 @@ class GitHub:
         try:
             http = github_http_response(result.stdout or b"", paginated)
         except GitHubError:
-            if (not transport or self._denied_partial_read(result.stdout or b"", result.stderr or b"", paginated)
-                    or final_attempt):
+            denied = self._denied_partial_read(
+                result.stdout or b"", result.stderr or b"", paginated)
+            if not transport or denied or final_attempt:
                 raise
             return None
         transient = result.returncode == 1 and (
@@ -1343,23 +1401,13 @@ class GitHub:
         deadline = time.monotonic() + ASSET_DOWNLOAD_TIMEOUT
         try:
             for attempt in range(API_READ_ATTEMPTS):
-                if time.monotonic() >= deadline:
-                    raise subprocess.TimeoutExpired(command, ASSET_DOWNLOAD_TIMEOUT)
-                result = _stream_asset(command, output, deadline=deadline, frame_http=True)
-                if time.monotonic() >= deadline:
-                    raise subprocess.TimeoutExpired(command, ASSET_DOWNLOAD_TIMEOUT)
-                http = github_http_response(result.stdout) if result.stdout else None
+                result, http = self._asset_attempt(command, output, deadline)
                 status = http[0] if http is not None else None
-                if (attempt == API_READ_ATTEMPTS - 1
-                        or not self._transient_asset_failure(result, status)):
+                if attempt == API_READ_ATTEMPTS - 1 or not self._transient_asset_failure(
+                        result, status):
                     self.response(result, f"GET {endpoint}", http)
                     return
-                delay = random.uniform(1, 2 ** (attempt + 1))  # nosec B311
-                if delay >= deadline - time.monotonic():
-                    raise subprocess.TimeoutExpired(command, ASSET_DOWNLOAD_TIMEOUT)
-                time.sleep(delay)
-                if time.monotonic() >= deadline:
-                    raise subprocess.TimeoutExpired(command, ASSET_DOWNLOAD_TIMEOUT)
+                self._asset_retry_pause(command, deadline, attempt)
                 # The previous child has been reaped before touching its staging.
                 output.reset_for_retry()
         except subprocess.TimeoutExpired as error:
@@ -1367,6 +1415,29 @@ class GitHub:
                 f"GET {endpoint}: asset download exceeded {ASSET_DOWNLOAD_TIMEOUT} seconds"
             ) from error
         raise AssertionError("Asset GET retry loop must return or raise")
+
+    @staticmethod
+    def _asset_attempt(
+        command: list[str], output: _AssetWriter, deadline: float,
+    ) -> tuple[ProcessResult, tuple[int, bytes] | None]:
+        """Stream one whole-asset GET inside the shared deadline."""
+        if time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired(command, ASSET_DOWNLOAD_TIMEOUT)
+        result = _stream_asset(command, output, deadline=deadline, frame_http=True)
+        if time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired(command, ASSET_DOWNLOAD_TIMEOUT)
+        http = github_http_response(result.stdout) if result.stdout else None
+        return result, http
+
+    @staticmethod
+    def _asset_retry_pause(command: list[str], deadline: float, attempt: int) -> None:
+        """Back off before a retry, refusing any wait the deadline cannot cover."""
+        delay = random.uniform(1, 2 ** (attempt + 1))  # nosec B311
+        if delay >= deadline - time.monotonic():
+            raise subprocess.TimeoutExpired(command, ASSET_DOWNLOAD_TIMEOUT)
+        time.sleep(delay)
+        if time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired(command, ASSET_DOWNLOAD_TIMEOUT)
 
     @staticmethod
     def _upload_asset_identity(path: Path) -> AssetIdentity:
@@ -1509,7 +1580,7 @@ class GitHub:
     def upload(self, tag: str, path: Path, *, release_id: int) -> None:
         """Upload once, reconciling ambiguous outcomes before one safe retry."""
         require(TAG_RE.fullmatch(tag), "Unsupported release upload tag")
-        release_id = positive(release_id, "release ID")
+        release_id = positive(release_id, RELEASE_ID_LABEL)
         require(
             path.is_absolute() and NAME_RE.fullmatch(path.name), "Unsafe upload path"
         )
@@ -2215,7 +2286,7 @@ def validate_run(
             run.get("status") == "in_progress", "Publication run is not in progress"
         )
     if gate:
-        release_gate_ready(gh, positive(run.get("id"), "run ID"), sha, attempt)
+        release_gate_ready(gh, positive(run.get("id"), RUN_ID_LABEL), sha, attempt)
 
 
 class ExecutionJobProof(NamedTuple):
@@ -2982,7 +3053,7 @@ def _reconcile_created_release(
             "Release inventory changed during readback")
     matches = [row for row in second if row.get("tag_name") == payload["tag_name"]]
     require(len(matches) == 1, "Create readback requires one matching release")
-    release_id = positive(matches[0].get("id"), "release ID")
+    release_id = positive(matches[0].get("id"), RELEASE_ID_LABEL)
 
     def checked_release(value: object) -> JSONObject:
         require(isinstance(value, dict), "Invalid create readback release")
@@ -3055,7 +3126,7 @@ def _publish_prepared(
         release.get("draft") is True and release.get("tag_name") == tag,
         "Unexpected draft release response",
     )
-    release_id = positive(release.get("id"), "release ID")
+    release_id = positive(release.get("id"), RELEASE_ID_LABEL)
     for path in sorted(directory.iterdir()):
         gh.upload(tag, path, release_id=release_id)
     uploaded = gh.pages(f"releases/{release_id}/assets")
@@ -3164,7 +3235,7 @@ def candidate(args: argparse.Namespace) -> JSONObject:
         "Source SHA must be a full lowercase 40-character commit SHA",
     )
     run_id, attempt = (
-        positive(args.run_id, "run ID"),
+        positive(args.run_id, RUN_ID_LABEL),
         positive(args.run_attempt, "run attempt"),
     )
     info = repository_info(gh)
@@ -3751,7 +3822,7 @@ def promote(args: argparse.Namespace) -> JSONObject:
         ),
         "Promotion requires a strict vX.Y.Z-rc.N tag",
     )
-    current_id = positive(args.run_id, "run ID")
+    current_id = positive(args.run_id, RUN_ID_LABEL)
     publisher_attempt = positive(os.environ.get("GITHUB_RUN_ATTEMPT"), "current run attempt")
     info = repository_info(gh)
     execution_proof: list[ExecutionJobProof] = []
