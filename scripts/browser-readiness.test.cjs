@@ -3,15 +3,54 @@
 const assert = require('node:assert/strict')
 const http = require('node:http')
 const path = require('node:path')
+const test = require('node:test')
 const { waitForHydratedDashboard } = require('./browser-readiness.cjs')
 const { runSocketCloseControl } = require('./browser-socket-fixture.test.cjs')
 
-const modulePath = process.env.CI_PLAYWRIGHT_MODULE
-assert(modulePath && path.isAbsolute(modulePath), 'Set CI_PLAYWRIGHT_MODULE to the isolated toolchain')
-const playwright = require(modulePath)
-const engine = process.env.CI_BROWSER_ENGINE || 'chromium'
-const channel = process.env.CI_BROWSER_CHANNEL || ''
-assert(['chromium', 'firefox', 'webkit'].includes(engine), 'Unsupported browser engine')
+function recordingPage() {
+  const waits = []
+  return {
+    waits,
+    getByText(text) {
+      const locator = { waitFor: async options => waits.push([text, options.state]) }
+      locator.first = () => locator
+      return locator
+    },
+    locator(selector) { return { waitFor: async options => waits.push([selector, options.state]) } },
+  }
+}
+
+/** Run the offline contract tests here so the browser harness reuses the module as-is. */
+function registerReadinessContractTests() {
+  test('waitForHydratedDashboard requires visible telemetry and connected transport', async () => {
+    const page = recordingPage()
+    await waitForHydratedDashboard(page, 42)
+    assert.deepEqual(page.waits, [
+      ['42%', 'visible'],
+      ['[data-testid="transport-status"][data-connected="true"]', 'visible'],
+    ])
+  })
+  test('waitForHydratedDashboard requires the public read-only banner in public mode', async () => {
+    const page = recordingPage()
+    await waitForHydratedDashboard(page, 61, true)
+    assert.deepEqual(page.waits, [
+      ['61%', 'visible'],
+      ['PUBLIC · READ-ONLY', 'visible'],
+    ])
+  })
+  test('waitForHydratedDashboard rejects a non-finite expected state of charge', async () => {
+    await assert.rejects(waitForHydratedDashboard(recordingPage(), Number.NaN), /state of charge/)
+  })
+}
+
+function playwrightToolchain() {
+  const modulePath = process.env.CI_PLAYWRIGHT_MODULE
+  assert(modulePath && path.isAbsolute(modulePath), 'Set CI_PLAYWRIGHT_MODULE to the isolated toolchain')
+  const engine = process.env.CI_BROWSER_ENGINE || 'chromium'
+  assert(['chromium', 'firefox', 'webkit'].includes(engine), 'Unsupported browser engine')
+  const channel = process.env.CI_BROWSER_CHANNEL || ''
+  return { playwright: require(modulePath), engine, channel }
+}
 const pending = new Map()
 const waitingStates = new Map()
 let reverseStateObserved
@@ -76,6 +115,7 @@ const server = http.createServer((req, res) => {
 })
 
 async function runReadinessControls() {
+  const { playwright, engine, channel } = playwrightToolchain()
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   let browser
   try {
@@ -161,4 +201,6 @@ async function runReadinessControls() {
 }
 
 module.exports = { runReadinessControls }
-if (require.main === module) runReadinessControls().catch(error => { console.error(error); process.exitCode = 1 })
+// The browser controls are driven by browser-acceptance.cjs; running this file
+// directly executes its offline contract tests instead.
+if (require.main === module) registerReadinessContractTests()
