@@ -26,7 +26,7 @@ spec:
         kubernetes.io/hostname: worker-1
       containers:
         - name: dashboard
-          image: alvit/inverter-dashboard:latest
+          image: alvit/inverter-dashboard:1.8.35
           imagePullPolicy: Always
           securityContext:
             allowPrivilegeEscalation: false
