@@ -72,3 +72,5 @@ oom-*
 .compatibility/
 node_modules/
 A*S.md
+
+AGENTS.md
