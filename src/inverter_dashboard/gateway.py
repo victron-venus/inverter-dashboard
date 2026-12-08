@@ -127,17 +127,15 @@ def choose_startup_source(
     return "none"
 
 
-async def probe_mqtt_reachable(timeout: float = MQTT_PROBE_TIMEOUT_SECS) -> bool:
+async def probe_mqtt_reachable() -> bool:
     """True when ``MQTT_HOST:MQTT_PORT`` accepts a TCP connection."""
     host = (config.MQTT_HOST or "").strip()
     if not host:
         return False
     port = int(config.MQTT_PORT or 1883)
     try:
-        _reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(host, port),
-            timeout=timeout,
-        )
+        async with asyncio.timeout(MQTT_PROBE_TIMEOUT_SECS):
+            _reader, writer = await asyncio.open_connection(host, port)
     except Exception as e:  # pylint: disable=broad-except
         logger.debug("MQTT probe %s:%s failed: %s", host, port, e)
         return False
