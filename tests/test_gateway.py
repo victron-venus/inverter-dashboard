@@ -113,7 +113,8 @@ async def test_probe_mqtt_reachable_tcp_ok(monkeypatch):
     monkeypatch.setattr(config, "MQTT_HOST", "broker.local")
     monkeypatch.setattr(config, "MQTT_PORT", 1883)
     monkeypatch.setattr(gateway.asyncio, "open_connection", _open)
-    assert await gateway.probe_mqtt_reachable(timeout=1.0) is True
+    monkeypatch.setattr(gateway, "MQTT_PROBE_TIMEOUT_SECS", 1.0)
+    assert await gateway.probe_mqtt_reachable() is True
 
 
 @pytest.mark.asyncio
@@ -124,7 +125,8 @@ async def test_probe_mqtt_reachable_tcp_fail(monkeypatch):
     monkeypatch.setattr(config, "MQTT_HOST", "broker.local")
     monkeypatch.setattr(config, "MQTT_PORT", 1883)
     monkeypatch.setattr(gateway.asyncio, "open_connection", _open)
-    assert await gateway.probe_mqtt_reachable(timeout=1.0) is False
+    monkeypatch.setattr(gateway, "MQTT_PROBE_TIMEOUT_SECS", 1.0)
+    assert await gateway.probe_mqtt_reachable() is False
 
 
 def test_apply_snapshot_maps_live_tiles(ms):

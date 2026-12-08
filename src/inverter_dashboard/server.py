@@ -407,8 +407,8 @@ class MqttState(CerboOverlayMixin):
             self._handle_cerbo_device(topic, payload)
 
     def handle_ev(self, topic: str, payload: bytes) -> None:
-        if self._portal_id:
-            self._handle_cerbo_device(topic, payload)
+        # EV and water topics share the identical portal-gated Cerbo path.
+        self.handle_water(topic, payload)
 
     def get_state(self) -> dict[str, Any]:
         """Get current state"""

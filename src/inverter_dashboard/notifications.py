@@ -452,9 +452,10 @@ def mqtt_sync_alarms_from_snapshot(
 def _prune_snapshot_alarms(ms: Any, present: set[str]) -> bool:
     """An IGW snapshot is complete: absent raw alarm leaves no longer own banners."""
     changed = False
-    for topic in list(ms._alarm_values):
-        if not topic.startswith("igw/") or topic in present:
-            continue
+    stale = [
+        topic for topic in ms._alarm_values if topic.startswith("igw/") and topic not in present
+    ]
+    for topic in stale:
         del ms._alarm_values[topic]
         _, bucket, key = topic.split("/", 2)
         parsed = parse_alarm_leaf_key(bucket, key)

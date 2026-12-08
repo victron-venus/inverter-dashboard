@@ -1,5 +1,6 @@
 /** Exercise the mocked close handshake and reload with the selected real browser. */
 const assert = require('node:assert/strict')
+const test = require('node:test')
 const { trackMockSocket } = require('./browser-socket-fixture.cjs')
 
 async function runSocketCloseControl(browser, origin) {
@@ -49,6 +50,45 @@ async function runSocketCloseControl(browser, origin) {
   } finally {
     await context.close()
   }
+}
+
+function fakeSocket() {
+  return {
+    handler: undefined,
+    closeCalls: [],
+    onClose(handler) { this.handler = handler },
+    close(options) { this.closeCalls.push(options) },
+  }
+}
+
+// Registered only when this file is the entry point so the browser harness can
+// reuse runSocketCloseControl without emitting test output into its evidence.
+if (require.main === module) {
+  test('trackMockSocket answers a close once and drops reserved client codes', () => {
+    const sockets = new Set()
+    const reserved = fakeSocket()
+    trackMockSocket(reserved, sockets)
+    assert.equal(sockets.size, 1)
+    reserved.handler(1005, 'no status')
+    assert.deepEqual(reserved.closeCalls, [{}])
+    assert.equal(sockets.size, 0)
+    reserved.handler(1000, 'duplicate')
+    assert.equal(reserved.closeCalls.length, 1, 'A closed socket must not acknowledge twice')
+  })
+  test('trackMockSocket preserves client-supplied close metadata', () => {
+    for (const code of [1000, 3001, 4999]) {
+      const sockets = new Set()
+      const socket = fakeSocket()
+      trackMockSocket(socket, sockets)
+      socket.handler(code, 'client reason')
+      assert.deepEqual(socket.closeCalls, [{ code, reason: 'client reason' }])
+    }
+    const sockets = new Set()
+    const outOfRange = fakeSocket()
+    trackMockSocket(outOfRange, sockets)
+    outOfRange.handler(5000, 'too high')
+    assert.deepEqual(outOfRange.closeCalls, [{}])
+  })
 }
 
 module.exports = { runSocketCloseControl }
