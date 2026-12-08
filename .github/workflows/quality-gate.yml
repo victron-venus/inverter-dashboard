@@ -150,7 +150,7 @@ jobs:
       - scope
       - check-0
     if: ${{ needs.scope.outputs.run == 'true' }}
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/coverage-upload.yml@53886319e9b76f38db26e6257d19c4f3a7c7547b # main
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/coverage-upload.yml@74bffa9272cdead992a32463b72c5befb412cd96 # main
     permissions:
       contents: read
       actions: read
