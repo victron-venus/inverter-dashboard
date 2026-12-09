@@ -5,7 +5,13 @@ worker label and ingress host in a local copy before applying them. Keep real
 addresses, cluster contexts, operational notes and credentials under
 `.local-private/` (ignored by Git) or in a private configuration store.
 
-Image: `alvit/inverter-dashboard` (Docker Hub); `kustomization.yaml` pins the tag.
+`kustomization.yaml` retains a historical verified 1.8.24 example image built
+from source `2476df7`, pinned by digest. This does not identify the current
+application release or the image running in your cluster. Choose and verify
+the intended release before updating your local manifests.
+The registry hostname is a placeholder: set `images[].newName` to
+the registry holding that exact image in your ignored local copy. This image
+contains `/health/live`; do not pair these probes with an older image.
 The deployment example selects `worker-1`; choose a worker in your own cluster.
 The namespace and resource names use the generic application name
 `inverter-dashboard`.
@@ -20,8 +26,11 @@ chmod 600 .local-private/dashboard/*.yaml
 ```
 
 Edit that local copy's ConfigMap, Deployment and Ingress for your environment.
+Edit its Kustomization registry hostname as described above; keep the pinned
+digest. Use a new verified digest when upgrading, and roll back the image and
+its compatible probe manifest together.
 Set `CERBO_PORTAL_ID` locally when portal-specific water/EV mapping is needed.
-The public ConfigMap leaves it empty and uses `https://gateway.example.com` as
+The public ConfigMap leaves it empty and uses `https://gateway.example.com:9151` as
 a documentation-only gateway address. Real configuration must stay out of commits.
 
 `02-secret.example.yaml` is deliberately excluded from the Kustomize resources.
@@ -38,19 +47,32 @@ leave `GATEWAY_ENABLED` unset or false to keep the existing direct MQTT path.
 
 Choose a gateway route for your deployment:
 
-- HTTPS: `https://gateway.example.com`. Use the gateway bearer token and, when
+- Native HTTPS: `https://gateway.example.com:9151`. Use the certificate's DNS name
+  resolving to the gateway service and the gateway bearer token. Leave both
+  Cloudflare Access fields empty for this direct connection.
+- Public HTTPS: `https://gateway.example.com`. Use the gateway bearer token and, when
   Cloudflare Access protects the endpoint, the corresponding service-token headers.
-- In-cluster example: `http://inverter-gateway.gateway.svc.cluster.local:8080`.
-  This uses the gateway bearer token without Cloudflare Access headers.
-- NodePort example: `http://192.0.2.10:30080`. This documentation address must be
-  replaced locally. LAN HTTP sends the bearer token and telemetry without TLS;
-  use HTTPS when that network exposure is not acceptable.
+- HTTPS NodePort: `https://gateway.example.com:30151`. Its DNS name must resolve
+  to a reachable node and match the gateway certificate.
+
+HTTP gateway URLs are rejected, including LAN and in-cluster addresses. Use an
+HTTPS origin without a path prefix, query, fragment or embedded credentials.
+Snapshot polling and commands refuse all redirects, including same-origin
+redirects, before a second request can receive credentials. Configure the final
+HTTPS endpoint directly. The gateway may still keep its HTTP listener for other
+clients awaiting migration; this dashboard no longer uses it.
+
+Certificate chain and hostname verification remain enabled. Public certificates
+use HTTPX's default CA bundle. For a private CA, mount the trusted PEM bundle and
+set `SSL_CERT_FILE` (or `SSL_CERT_DIR`) in the dashboard environment; never disable
+certificate verification. Ensure the chosen DNS name resolves inside the pod.
 
 Set `GATEWAY_URL` and `GATEWAY_POLL_INTERVAL` in the local ConfigMap. Keep
 `GATEWAY_API_TOKEN`, `GATEWAY_ACCESS_CLIENT_ID` and
 `GATEWAY_ACCESS_CLIENT_SECRET` in the `inverter-dashboard-gateway` Secret.
-Leave both Access values empty for an explicitly selected route that does not
-use Cloudflare Access. Do not copy credentials into the public example.
+Leave both Access values empty for a route that does not use Cloudflare Access.
+A partial Access pair is rejected before any request. Do not copy credentials
+into the public example.
 
 Create that Secret from a protected local environment file:
 
@@ -88,10 +110,36 @@ Cerbo-oriented `victron-venus/inverter-dashboard-node-red` image.
 
 ## Smoke checks
 
+Kubernetes and container liveness probes use `/health/live`. This endpoint checks
+the HTTP event loop without loading the SPA, authenticating a dashboard session,
+or building a live telemetry payload. Keep probe timeouts at five seconds on
+shared workers. A healthy process alone does not prove that the gateway or Home
+Assistant has fresh data; check `/api/state` separately below. Normal shutdown
+cancels and joins the HA poller, transport tasks, and version check before clearing
+the MQTT client.
+
+The startup probe allows up to five minutes for cold imports on a busy worker
+before liveness checks take over.
+
+The example uses the image's UID/GID1000, a read-only root filesystem and a bounded
+writable `/tmp`. Self-update is disabled; replace the tested image to upgrade.
+The mounted connection configuration remains read-only. To persist runtime
+preferences, set `INVERTER_DASHBOARD_SETTINGS_FILE` to a writable persistent path,
+for example `/var/lib/inverter-dashboard/settings/dashboard_settings.json`, and
+mount a volume whose permissions allow the runtime UID to create private files.
+Do not point this variable into the Secret mount. The public example does not
+provision that volume for you.
+
+If enabling Web Push, configure a separate `WEB_PUSH_DATA_DIR` below a persistent
+local volume, use one replica with a Recreate rollout strategy, and preserve its
+VAPID identity/subscriptions across updates. Do not use `emptyDir` for either
+persistent settings or Web Push state. See the [configuration reference](../../docs/configuration.md)
+and [notification lifecycle](../../docs/notifications.md).
+
 Set these variables to your local deployment values:
 
 ```bash
-export GATEWAY_URL="https://gateway.example.com"
+export GATEWAY_URL="https://gateway.example.com:9151"
 export DASHBOARD_URL="https://dashboard.example.com"
 
 curl -fsS "${GATEWAY_URL}/health"
@@ -106,5 +154,5 @@ connectivity from every worker. In IGW-only mode, verify `data_source=igw` and
 `gateway_connected=true`; native MQTT may remain disconnected. Measured zero
 values are valid. Keep deployment-specific results and diagnosis in private notes.
 
-The server accepts both layouts: `frontend/dist` (Dockerfile) and flat `static/`
-plus `templates/` (docker-publish image). Vite assets are mounted at `/assets`.
+The server accepts the recorded `static/` layout and the legacy `static/dist/`
+layout. Vite assets are mounted at `/assets`; see [frontend provenance](../../docs/frontend-assets.md).

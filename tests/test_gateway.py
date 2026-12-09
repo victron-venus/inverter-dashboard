@@ -113,7 +113,8 @@ async def test_probe_mqtt_reachable_tcp_ok(monkeypatch):
     monkeypatch.setattr(config, "MQTT_HOST", "broker.local")
     monkeypatch.setattr(config, "MQTT_PORT", 1883)
     monkeypatch.setattr(gateway.asyncio, "open_connection", _open)
-    assert await gateway.probe_mqtt_reachable(timeout=1.0) is True
+    monkeypatch.setattr(gateway, "MQTT_PROBE_TIMEOUT_SECS", 1.0)
+    assert await gateway.probe_mqtt_reachable() is True
 
 
 @pytest.mark.asyncio
@@ -124,7 +125,8 @@ async def test_probe_mqtt_reachable_tcp_fail(monkeypatch):
     monkeypatch.setattr(config, "MQTT_HOST", "broker.local")
     monkeypatch.setattr(config, "MQTT_PORT", 1883)
     monkeypatch.setattr(gateway.asyncio, "open_connection", _open)
-    assert await gateway.probe_mqtt_reachable(timeout=1.0) is False
+    monkeypatch.setattr(gateway, "MQTT_PROBE_TIMEOUT_SECS", 1.0)
+    assert await gateway.probe_mqtt_reachable() is False
 
 
 def test_apply_snapshot_maps_live_tiles(ms):
@@ -167,13 +169,13 @@ def test_apply_snapshot_maps_live_tiles(ms):
     assert ms.current_state["g1"] == 10.0
     assert ms.current_state["gt"] == 15.0
     assert ms.current_state["tt"] == 120.0
-    assert ms.current_state["battery_soc"] == 61.0
+    assert ms.current_state["battery_soc"] == 50
     assert ms.current_state["battery_power"] == -590.0
     assert ms.current_state["mppt_total"] == 300.0
     assert ms.current_state["solar_total"] == 500.0
     assert ms.current_state["setpoint"] == -500.0
     assert ms.current_state["inverter_state"] == "Inverting"
-    assert ms.current_state["loads"]["Oven"] == 420.0
+    assert ms.current_state["loads"]["81"] == 420.0
     assert ms.current_state["water_level"] == 91.0
     assert ms.current_state["ev_charging_kw"] == 1.5
 
@@ -184,6 +186,7 @@ def test_low_tank_level_stays_percentage(ms):
 
 
 def test_build_headers_includes_cf_and_bearer(monkeypatch):
+    monkeypatch.setattr(config, "GATEWAY_URL", "https://gateway.example.com")
     monkeypatch.setattr(config, "GATEWAY_ACCESS_CLIENT_ID", "cid")
     monkeypatch.setattr(config, "GATEWAY_ACCESS_CLIENT_SECRET", "csec")
     monkeypatch.setattr(config, "GATEWAY_API_TOKEN", "tok")

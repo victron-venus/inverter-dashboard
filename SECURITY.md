@@ -1,21 +1,27 @@
-# Security Policy
+# Security policy
 
-## Supported Versions
+## Reporting a vulnerability
 
-Use this section to tell people about which versions of your project are
-currently being supported with security updates.
+Send vulnerability details privately using [GitHub's Report a vulnerability form](https://github.com/victron-venus/inverter-dashboard/security/advisories/new). Include the affected commit or release, reproduction steps, impact and a suggested mitigation if known. Remove live secrets and personal information. Do not open a public issue with exploit details. If private reporting is temporarily unavailable, open a public issue requesting a confidential contact without disclosing the vulnerability.
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 5.1.x   | :white_check_mark: |
-| 5.0.x   | :x:                |
-| 4.0.x   | :white_check_mark: |
-| < 4.0   | :x:                |
+Maintainers aim to acknowledge reports within 14 days, investigate promptly and coordinate disclosure with the reporter. Critical confirmed vulnerabilities receive priority. Publicly known exploitable medium-or-higher vulnerabilities must be corrected within 60 days of becoming publicly known; privately reported confirmed issues receive the same remediation target from confirmation. Coordinate normal public disclosure with a fix or effective mitigation. If active exploitation or another urgent risk requires earlier warning, promptly publish the affected scope and available protective steps while remediation continues. Release notes should identify any assigned CVE or equivalent advisory identifier for fixes. Credit vulnerability reporters when publishing a fix, with their permission and preferred attribution. These are maintenance policies, not claims about historical response times.
 
-## Reporting a Vulnerability
+## Supported code
 
-Use this section to tell people how to report a vulnerability.
+Security fixes are developed on the current default branch and released through the repository's normal delivery process. Older releases are not guaranteed backports; reproduce against the current code where practical and include the original affected version in the report. A prerelease or development build is not a promise of production or hardware acceptance.
 
-Tell them where to go, how often they can expect to get an update on a
-reported vulnerability, what to expect if the vulnerability is accepted or
-declined, etc.
+## Trust boundaries
+
+The HTTP/WebSocket service and MQTT/Home Assistant connections cross trust boundaries. Configure authentication and TLS at the documented deployment boundary, protect persisted credentials and limit command publishers. Self-update is opt-in and executes trusted repository code; dashboard controls can affect real equipment.
+
+The [TLS policy](docs/tls-policy.md) documents certificate verification and exact
+key-size checks for HTTPX connections and HTTPS proxies, MQTT, Web Push, the
+loopback health probe and the built-in HTTPS server's configured identity.
+
+## Secure development and delivery
+
+Validate external values at trust boundaries, reject unsupported or malformed commands, avoid shell interpolation, preserve certificate verification, and use maintained cryptographic libraries rather than custom cryptography. Apply least privilege to service accounts, repository tokens and filesystem permissions. Follow [CONTRIBUTING.md](CONTRIBUTING.md) for validation and review.
+
+Obtain source and published artifacts through the repository's HTTPS URLs. Verify published checksums or provenance when provided, over an authenticated channel. Keep local configuration, credentials and private keys out of source control and logs. Report suspected exposure through the private channel so credentials can be revoked and replaced; deleting a file alone does not revoke it.
+
+[OpenSSF evidence and remaining verification](docs/openssf-evidence.md) is maintained separately from this policy.

@@ -16,7 +16,7 @@ def configured_ha(monkeypatch):
         "_boolean_entities",
         {
             "only_charging": "input_boolean.only_charging",
-            "legacy_alias": "binary_sensor.no_feed",
+            "legacy_alias": "input_boolean.no_feed",
             "holiday": "input_boolean.holiday",
         },
     )
@@ -84,7 +84,12 @@ def test_cerbo_and_controller_survive_ha_overlay(configured_ha, monkeypatch, con
 
     for key in ("battery_soc", "water_level", "pump_switch", "car_soc", "loads", "daily_stats"):
         assert merged[key] == original[key]
-    assert merged["booleans"] == {"only_charging": True, "no_feed": False, "holiday": False}
+    assert merged["booleans"] == {
+        "only_charging": True,
+        "no_feed": False,
+        "holiday": False if connected else None,
+        "home_light": True if connected else None,
+    }
     assert "legacy_alias" not in merged["booleans"]
     assert merged["home_light"] is connected
     assert merged["washer_time"] == (5400 if connected else 0)
@@ -114,11 +119,11 @@ async def test_poll_skips_old_cerbo_mirrors_but_keeps_appliances(configured_ha, 
     assert overlay["washer_power"] is True
     assert overlay["room_temperature"] == 21.5
     assert not ha_client.is_toggle_allowed("input_boolean.only_charging")
-    assert not ha_client.is_toggle_allowed("binary_sensor.no_feed")
+    assert not ha_client.is_toggle_allowed("input_boolean.no_feed")
     assert not ha_client.is_toggle_allowed("switch.old_pump")
     assert ha_client.is_toggle_allowed("light.kitchen")
 
 
 def test_ha_outage_does_not_create_unknown_controller_flags(configured_ha, monkeypatch):
     monkeypatch.setattr(ha_client, "_overlay", {"ha_direct_connected": False})
-    assert ha_client.merge_overlay({})["booleans"] == {"holiday": False}
+    assert ha_client.merge_overlay({})["booleans"] == {"holiday": None, "home_light": None}

@@ -32,120 +32,238 @@ jobs:
       fail-fast: false
       matrix:
         include:
-        - platform: linux-x86_64
-          runner: ubuntu-24.04
-          executable: inverter-dashboard
-        - platform: macos-x86_64
-          runner: macos-15-intel
-          executable: inverter-dashboard
-        - platform: macos-arm64
-          runner: macos-14
-          executable: inverter-dashboard
-        - platform: windows-x86_64
-          runner: windows-2025
-          executable: inverter-dashboard.exe
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+            executable: inverter-dashboard
+          - platform: macos-x86_64
+            runner: macos-15-intel
+            executable: inverter-dashboard
+          - platform: macos-arm64
+            runner: macos-15
+            executable: inverter-dashboard
+          - platform: windows-x86_64
+            runner: windows-2025
+            executable: inverter-dashboard.exe
     steps:
-    - name: Harden the runner
-      uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1
-      with:
-        egress-policy: audit
-    - name: Checkout
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-    - name: Set up Python
-      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
-      with:
-        python-version: ${{ env.PYTHON_VERSION }}
-    - name: Download frozen release version plan
-      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-      with:
-        name: ${{ inputs.release_plan_artifact }}
-        path: .
-    - name: Apply frozen release version inputs
-      shell: bash
-      run: python3 scripts/version_plan.py sync --root . --plan .release-plan.json
-    - name: Verify committed release version
-      run: python3 scripts/check-release-version.py "$RELEASE_VERSION" "$RELEASE_CHANNEL"
-    - name: Set up uv
-      uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d
-      with:
-        version: 0.12.7
-    - name: Install locked dependencies
-      run: uv sync --locked --group packaging --no-dev --no-install-project --no-build
-    - name: Build binary
-      run: uv run --no-sync --no-build python -m PyInstaller --clean --noconfirm inverter-dashboard.spec
-    - name: Smoke test frozen application
-      run: uv run --no-sync --no-build python scripts/check_frozen_binary.py dist/${{ matrix.executable }}
-    - name: Package verified binary
-      run: uv run --no-sync --no-build python scripts/package_binary.py dist/${{ matrix.executable }} ${{ matrix.platform }}
-    - name: Verify and stage versioned release assets
-      shell: bash
-      env:
-        RELEASE_ASSET_TARGET: ${{ matrix.platform }}
-        RELEASE_ASSET_PATTERN_0: release/*
-      run: python3 scripts/stage_release_assets.py --target "$RELEASE_ASSET_TARGET" --pattern "$RELEASE_ASSET_PATTERN_0"
-    - name: Store release assets
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-      with:
-        name: release-assets-${{ matrix.platform }}
-        path: release-assets/${{ matrix.platform }}/*
-        if-no-files-found: error
-        retention-days: 14
+      - name: Harden the runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Download frozen release version plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.release_plan_artifact }}
+          path: .
+      - name: Apply frozen release version inputs
+        shell: bash
+        run: python3 scripts/version_plan.py sync --root . --plan .release-plan.json
+      - name: Verify committed release version
+        run: python3 scripts/check-release-version.py "$RELEASE_VERSION" "$RELEASE_CHANNEL"
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: 0.13.4
+      - name: Install locked dependencies
+        run: uv sync --locked --group packaging --no-dev --no-install-project --no-build
+      - name: Build binary
+        run: uv run --no-sync --no-build python -m PyInstaller --clean --noconfirm inverter-dashboard.spec
+      - name: Smoke test frozen application
+        run: uv run --no-sync --no-build python scripts/check_frozen_binary.py dist/${{ matrix.executable }}
+      - name: Package verified binary
+        run: uv run --no-sync --no-build python scripts/package_binary.py dist/${{ matrix.executable }} ${{ matrix.platform }}
+      - name: Verify and stage versioned release assets
+        shell: bash
+        env:
+          RELEASE_ASSET_TARGET: ${{ matrix.platform }}
+          RELEASE_ASSET_PATTERN_0: release/*
+        run: python3 scripts/stage_release_assets.py --target "$RELEASE_ASSET_TARGET" --pattern "$RELEASE_ASSET_PATTERN_0"
+      - name: Store release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets-${{ matrix.platform }}-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: release-assets/${{ matrix.platform }}/*
+          if-no-files-found: error
+          retention-days: 14
   container:
     name: Build container archive
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((vars.CI_RUNNER_MODE == 'self-hosted' || vars.CI_RUNNER_MODE == 'k3s') && (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && (vars.CI_RUNNER_RELEASE_LABELS || '[]') || '["ubuntu-latest"]') }}
     timeout-minutes: 60
+    outputs:
+      oci-artifact-id: ${{ steps.release-container.outputs.artifact-id }}
     steps:
-    - name: Harden runner
-      uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1
-      with:
-        egress-policy: audit
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-    - name: Set up release version tooling
-      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
-      with:
-        python-version: '3.12'
-    - name: Download frozen release version plan
-      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-      with:
-        name: ${{ inputs.release_plan_artifact }}
-        path: .
-    - name: Apply frozen release version inputs
-      shell: bash
-      run: python3 scripts/version_plan.py sync --root . --plan .release-plan.json
-    - name: Verify committed release version
-      run: python3 scripts/check-release-version.py "$RELEASE_VERSION" "$RELEASE_CHANNEL"
-    - uses: docker/setup-qemu-action@1f40c72289eff860ee54a304f1438e3cff362e0a
-    - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e
-    - name: Check container version metadata
-      id: image-version
-      run: python3 scripts/release_container_labels.py --github-output "$GITHUB_OUTPUT"
-    - name: Build OCI image archive
-      uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a
-      with:
-        context: .
-        platforms: linux/amd64,linux/arm64
-        push: false
-        outputs: type=oci,dest=inverter-dashboard-container.oci.tar
-        tags: inverter-dashboard:${{ inputs.version }}
-        sbom: true
-        provenance: mode=max
-        cache-from: type=gha
-        cache-to: type=gha,mode=max
-        labels: 'org.opencontainers.image.version=${{ steps.image-version.outputs.version }}
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up release version tooling
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Download frozen release version plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.release_plan_artifact }}
+          path: .
+      - name: Apply frozen release version inputs
+        shell: bash
+        run: python3 scripts/version_plan.py sync --root . --plan .release-plan.json
+      - name: Verify committed release version
+        run: python3 scripts/check-release-version.py "$RELEASE_VERSION" "$RELEASE_CHANNEL"
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Check container version metadata
+        id: image-version
+        run: python3 scripts/release_container_labels.py --github-output "$GITHUB_OUTPUT"
+      - name: Build OCI image archive
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: false
+          outputs: type=oci,dest=inverter-dashboard-container.oci.tar
+          tags: inverter-dashboard:${{ inputs.version }}
+          sbom: true
+          provenance: mode=max
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          labels: |
+            org.opencontainers.image.version=${{ steps.image-version.outputs.version }}
+            org.opencontainers.image.revision=${{ steps.image-version.outputs.revision }}
+      - name: Verify and stage versioned release assets
+        shell: bash
+        env:
+          RELEASE_ASSET_TARGET: container
+          RELEASE_ASSET_PATTERN_0: inverter-dashboard-container.oci.tar
+        run: python3 scripts/stage_release_assets.py --target "$RELEASE_ASSET_TARGET" --pattern "$RELEASE_ASSET_PATTERN_0"
+      - name: Store release assets
+        id: release-container
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets-container-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: release-assets/container/*
+          if-no-files-found: error
+          retention-days: 14
+  packaged-browser:
+    name: Exact OCI backend and browser acceptance
+    needs: container
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      browser-artifact-id: ${{ steps.candidate.outputs.artifact-id }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '22'
+      - name: Download exact same-run container artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.container.outputs.oci-artifact-id }}
+          path: packaged-container
+          merge-multiple: true
+      - name: Download frozen release plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: ${{ inputs.release_plan_artifact }}
+          path: .
+      - name: Install isolated, locked browser toolchain and OCI loader
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends skopeo
+          npm ci --prefix tools/browser-compatibility/playwright-1-64-0 --ignore-scripts
+          node tools/browser-compatibility/playwright-1-64-0/node_modules/playwright/cli.js install --with-deps chromium firefox webkit
+      - name: Check candidate safety contracts
+        run: |
+          python3 scripts/test_prepare_browser_candidate.py
+          python3 scripts/test_packaged_browser_fixture.py
+          python3 scripts/test_packaged_browser_network.py
+          node --test scripts/packaged_browser_contract.test.cjs
+          node --check scripts/packaged_browser_e2e.cjs
+      - name: Exercise exact OCI without rebuilding or equipment access
+        env:
+          CI_PLAYWRIGHT_MODULE: ${{ github.workspace }}/tools/browser-compatibility/playwright-1-64-0/node_modules/playwright
+          CONTAINER_ARTIFACT_ID: ${{ needs.container.outputs.oci-artifact-id }}
+        run: python3 scripts/packaged_browser_acceptance.py --artifacts packaged-container --output packaged-browser-output --artifact-id "$CONTAINER_ARTIFACT_ID"
+      - name: Upload exact served frontend candidate
+        id: candidate
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: browser-candidate-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: |
+            packaged-browser-output/browser-candidate.tar.gz
+            packaged-browser-output/browser-candidate.sha256
+          if-no-files-found: error
+          retention-days: 14
+      - name: Preserve actual backend and browser diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: packaged-browser-diagnostics-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: |
+            packaged-browser-output/*.json
+            packaged-browser-output/*.png
+            packaged-browser-output/*.log
+          # Early setup failures may precede diagnostics; required candidate/evidence uploads stay strict.
+          if-no-files-found: warn
+          retention-days: 14
+  browser-release:
+    name: Packaged frontend platform matrix
+    needs: packaged-browser
+    permissions:
+      contents: read
+      actions: read
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/typescript-ci.yml@74bffa9272cdead992a32463b72c5befb412cd96
+    with:
+      node-version: '22'
+      run-node-ci: false
+      browser-matrix-file: .github/browser-compatibility.json
+      browser-test-command: node scripts/browser-acceptance.cjs
+      browser-artifact-id: ${{ needs.packaged-browser.outputs.browser-artifact-id }}
+      browser-artifact-path: browser-candidate
+      browser-release-channel: ${{ inputs.channel }}
+      browser-extended: ${{ inputs.channel == 'rc' }}
+      browser-evidence-prefix: browser-release
+      browser-evidence-upload-retry: true
+      browser-prepare-command: |
+        PYTHON=python3
+        if ! "$PYTHON" -c 'import sys; assert sys.version_info >= (3, 12)' 2>/dev/null; then PYTHON=python; fi
+        "$PYTHON" scripts/prepare_browser_candidate.py browser-candidate browser-candidate-web
 
-          org.opencontainers.image.revision=${{ steps.image-version.outputs.revision }}
-
-          '
-    - name: Verify and stage versioned release assets
-      shell: bash
-      env:
-        RELEASE_ASSET_TARGET: container
-        RELEASE_ASSET_PATTERN_0: inverter-dashboard-container.oci.tar
-      run: python3 scripts/stage_release_assets.py --target "$RELEASE_ASSET_TARGET" --pattern "$RELEASE_ASSET_PATTERN_0"
-    - name: Store release assets
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-      with:
-        name: release-assets-container
-        path: release-assets/container/*
-        if-no-files-found: error
-        retention-days: 14
+  native-browser:
+    name: Candidate worker lifecycle and native Safari smoke
+    needs: packaged-browser
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/native-browser-acceptance.yml
+    with:
+      candidate_artifact_id: ${{ needs.packaged-browser.outputs.browser-artifact-id }}
+      channel: ${{ inputs.channel }}
+  browser-qualification:
+    name: Preserve complete packaged qualification
+    needs: [packaged-browser, browser-release, native-browser]
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/browser-release-evidence.yml
+    with:
+      candidate_artifact_id: ${{ needs.packaged-browser.outputs.browser-artifact-id }}
+      channel: ${{ inputs.channel }}
+      release_plan_artifact: ${{ inputs.release_plan_artifact }}

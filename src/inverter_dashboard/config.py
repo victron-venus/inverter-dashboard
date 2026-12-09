@@ -2,14 +2,54 @@
 Configuration for Inverter Dashboard using pydantic-settings
 """
 
-from pydantic import field_validator
+from urllib.parse import urlsplit
+
+import httpx
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from .push_subject import validate_push_subject
+
+
+def validate_gateway_url(value: str) -> str:
+    """Accept only an unambiguous HTTPS origin before attaching IGW credentials."""
+    error = "GATEWAY_URL must be an HTTPS origin without userinfo, path, query, or fragment"
+    if not value or any(character.isspace() or ord(character) < 32 for character in value):
+        raise ValueError(error)
+    if any(character in value for character in ("\\", "?", "#", "@")):
+        raise ValueError(error)
+    try:
+        url = httpx.URL(value)
+        raw_path = urlsplit(value).path
+    except (httpx.InvalidURL, ValueError):
+        raise ValueError(error) from None
+    if url.scheme != "https" or not url.is_absolute_url or not url.host:
+        raise ValueError(error)
+    if (
+        url.userinfo
+        or raw_path not in ("", "/")
+        or (url.port is not None and not 1 <= url.port <= 65535)
+    ):
+        raise ValueError(error)
+    return str(url).rstrip("/")
+
+
+def validate_gateway_access_pair(client_id: str, client_secret: str) -> tuple[str, str]:
+    """Native HTTPS needs no Access pair; public Access requires both fields."""
+    client_id, client_secret = client_id.strip(), client_secret.strip()
+    if bool(client_id) != bool(client_secret):
+        raise ValueError(
+            "GATEWAY_ACCESS_CLIENT_ID and GATEWAY_ACCESS_CLIENT_SECRET must be set together"
+        )
+    return client_id, client_secret
 
 
 class Config(BaseSettings):
     """Application configuration loaded from environment variables."""
 
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=".env", env_file_encoding="utf-8", extra="ignore", hide_input_in_errors=True
+    )
 
     # MQTT settings (Cerbo-direct / local-dev). Set "" for IGW-only (mp).
     # May coexist with GATEWAY_*; see gateway.choose_startup_source precedence.
@@ -34,6 +74,20 @@ class Config(BaseSettings):
     GATEWAY_API_TOKEN: str = ""
     GATEWAY_POLL_INTERVAL: float = 2.0
 
+    @field_validator("GATEWAY_URL")
+    @classmethod
+    def _validate_gateway_url(cls, value: str) -> str:
+        return validate_gateway_url(value) if value else ""
+
+    @model_validator(mode="after")
+    def _validate_gateway_settings(self):
+        if self.GATEWAY_ENABLED and not self.GATEWAY_URL:
+            raise ValueError("GATEWAY_ENABLED requires an HTTPS GATEWAY_URL")
+        validate_gateway_access_pair(
+            self.GATEWAY_ACCESS_CLIENT_ID, self.GATEWAY_ACCESS_CLIENT_SECRET
+        )
+        return self
+
     # Web server settings
     HOST: str = "127.0.0.1"
     WEB_PORT: int = 8080
@@ -42,6 +96,18 @@ class Config(BaseSettings):
     # Protects WebSocket commands and /api/* management endpoints.
     # Generate with: python3 -c "import secrets; print(secrets.token_urlsafe(32))"
     DASHBOARD_SECRET: str = ""
+
+    # Opt-in Web Push. State must live on a dedicated persistent private volume.
+    WEB_PUSH_ENABLED: bool = False
+    WEB_PUSH_DATA_DIR: str = ""
+    WEB_PUSH_SUBJECT: str = "https://github.com/victron-venus/inverter-dashboard"
+
+    @model_validator(mode="after")
+    def _validate_push_settings(self):
+        if self.WEB_PUSH_ENABLED and not self.WEB_PUSH_DATA_DIR:
+            raise ValueError("WEB_PUSH_ENABLED requires WEB_PUSH_DATA_DIR")
+        validate_push_subject(self.WEB_PUSH_SUBJECT)
+        return self
 
     # Self-update settings
     SELF_UPDATE_ENABLED: bool = False
@@ -70,10 +136,19 @@ class Config(BaseSettings):
     WATER_VALVE_INSTANCE: int = 2
 
     # EV system — dbus-ev / dbus-evcharger on the configured or discovered portal.
-    # Instances must match dbus-ev's local_config.py (vehicle) and
-    # dbus-evcharger's local_config.py (wallbox, instance 40).
-    EV_INSTANCE: int = 22
-    EVCHARGER_INSTANCE: int = 40
+    # Unset instances select the lowest connected device with usable telemetry.
+    # An explicit instance pins that device, including when it is unavailable.
+    EV_INSTANCE: int | None = None
+    EVCHARGER_INSTANCE: int | None = None
+
+    @field_validator("EV_INSTANCE", "EVCHARGER_INSTANCE", mode="before")
+    @classmethod
+    def _validate_ev_instance(cls, value):
+        if value is None or value in ("", "auto"):
+            return None
+        if isinstance(value, bool) or float(value) < 0:
+            raise ValueError("EV instance must be a non-negative integer or auto")
+        return value
 
     # Camera events — Frigate MQTT topic (empty disables camera monitoring).
     CAMERA_TOPIC: str = ""
@@ -85,7 +160,9 @@ class Config(BaseSettings):
     def GITHUB_RAW_URL(self) -> str:
         return f"https://raw.githubusercontent.com/{self.GITHUB_REPO}/main"
 
-    @field_validator("SELF_UPDATE_ENABLED", "MQTT_TLS", "GATEWAY_ENABLED", mode="before")
+    @field_validator(
+        "SELF_UPDATE_ENABLED", "MQTT_TLS", "GATEWAY_ENABLED", "WEB_PUSH_ENABLED", mode="before"
+    )
     @classmethod
     def _parse_bool(cls, v: str | bool) -> bool:
         if isinstance(v, bool):
@@ -113,6 +190,9 @@ GATEWAY_POLL_INTERVAL = config.GATEWAY_POLL_INTERVAL
 HOST = config.HOST
 WEB_PORT = config.WEB_PORT
 DASHBOARD_SECRET = config.DASHBOARD_SECRET
+WEB_PUSH_ENABLED = config.WEB_PUSH_ENABLED
+WEB_PUSH_DATA_DIR = config.WEB_PUSH_DATA_DIR
+WEB_PUSH_SUBJECT = config.WEB_PUSH_SUBJECT
 SELF_UPDATE_ENABLED = config.SELF_UPDATE_ENABLED
 UPDATE_PIN = config.UPDATE_PIN
 DEFAULT_POWER_MIN = config.DEFAULT_POWER_MIN

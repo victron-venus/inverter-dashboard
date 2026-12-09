@@ -12,6 +12,7 @@ Sources:
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 PLATFORM_FIELDS = frozenset(
@@ -31,7 +32,7 @@ PLATFORM_FIELDS = frozenset(
 def _as_bool(v: Any) -> bool | None:
     if isinstance(v, bool):
         return v
-    if isinstance(v, (int, float)):
+    if isinstance(v, (int, float)) and v in (0, 1):
         return bool(v)
     if isinstance(v, str):
         t = v.strip().lower()
@@ -45,12 +46,10 @@ def _as_bool(v: Any) -> bool | None:
 def _as_i64(v: Any) -> int | None:
     if isinstance(v, bool):
         return int(v)
-    if isinstance(v, (int, float)):
-        return int(v)
-    if isinstance(v, str):
+    if isinstance(v, (int, float, str)):
         try:
-            return int(float(v.strip()))
-        except ValueError:
+            return int(float(v.strip())) if isinstance(v, str) else int(v)
+        except (ValueError, OverflowError):
             return None
     return None
 
@@ -64,6 +63,29 @@ def _as_str(v: Any) -> str | None:
     if isinstance(v, (int, float, bool)):
         return str(v)
     return None
+
+
+def _event_datetime(value: Any) -> int | None:
+    """Positive, integral Venus Unix seconds; unknown values never become receipt time."""
+    if isinstance(value, bool):
+        return None
+    try:
+        # A near-integer string must not round into a different valid event and
+        # clear its dismissal. Validate it exactly before converting to seconds.
+        numeric = Decimal(value)
+        if (
+            not numeric.is_finite()
+            or numeric <= 0
+            or numeric > 253_402_300_799  # 9999-12-31T23:59:59Z, RFC3339's upper bound
+            or numeric != numeric.to_integral_value()
+        ):
+            return None
+        seconds = int(numeric)
+        # Also reject dates outside the RFC3339 range supported by our clients.
+        datetime.fromtimestamp(seconds, tz=UTC)
+        return seconds
+    except (InvalidOperation, TypeError, ValueError, OverflowError, OSError):
+        return None
 
 
 def normalize_notification(data: Any) -> dict[str, str] | None:
@@ -89,11 +111,19 @@ def normalize_notification(data: Any) -> dict[str, str] | None:
 
 def parse_platform_leaf_key(key: str) -> tuple[str, int, str] | None:
     """Parse ``<inst>/Notifications/<slot>/<Field>`` → (inst, slot, field)."""
+    if not isinstance(key, str):
+        return None
     parts = key.split("/")
     if len(parts) != 4 or parts[1] != "Notifications":
         return None
     inst, _, slot_s, field = parts
-    if field not in PLATFORM_FIELDS:
+    if (
+        not inst.isascii()
+        or not inst.isdecimal()
+        or not slot_s.isascii()
+        or not slot_s.isdecimal()
+        or field not in PLATFORM_FIELDS
+    ):
         return None
     try:
         slot = int(slot_s)
@@ -102,6 +132,39 @@ def parse_platform_leaf_key(key: str) -> tuple[str, int, str] | None:
     if slot < 0 or slot > 20:
         return None
     return inst, slot, field
+
+
+def alarm_value(value: Any) -> int | None:
+    """Accept only the discrete native alarm states, without numeric truncation."""
+    if value is None:
+        return 0
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        numeric = Decimal(value)
+        if numeric.is_finite() and numeric in (0, 1, 2):
+            return int(numeric)
+    except (InvalidOperation, ValueError):
+        return None
+    return None
+
+
+def exact_json_number(value: str) -> int | str:
+    """Keep JSON enum numbers exact without changing supported 1.0/1e0 values."""
+    numeric = alarm_value(value)
+    return numeric if numeric is not None else value
+
+
+def _valid_platform_value(field: str, value: Any) -> bool:
+    if value is None:
+        return True
+    if field == "DateTime":
+        return isinstance(value, (str, int, float))
+    if field in ("Description", "DeviceName", "Service"):
+        return isinstance(value, str)
+    if field == "Type":
+        return alarm_value(value) is not None
+    return _as_bool(value) is not None
 
 
 def _slot_level(notif_type: int | None) -> str:
@@ -114,10 +177,8 @@ def _slot_level(notif_type: int | None) -> str:
 
 
 def _slot_should_show(slot: dict[str, Any]) -> bool:
-    """Mirror desktop PlatformNotifSlot::should_show (+ hide Active=false)."""
+    """Mirror desktop: cleared conditions still need acknowledgement in GUIv2."""
     if slot.get("user_dismissed") or slot.get("acknowledged"):
-        return False
-    if slot.get("active") is False:
         return False
     desc = (slot.get("description") or "").strip()
     return bool(desc)
@@ -130,7 +191,7 @@ def _slot_to_notification(inst: str, slot_n: int, slot: dict[str, Any]) -> dict[
     body = (slot.get("device_name") or slot.get("service") or "").strip()
     ts = ""
     dt = slot.get("date_time")
-    if isinstance(dt, int):
+    if isinstance(dt, int) and dt > 0:
         try:
             ts = datetime.fromtimestamp(dt, tz=UTC).isoformat()
         except (OverflowError, OSError, ValueError):
@@ -147,6 +208,15 @@ def _slot_to_notification(inst: str, slot_n: int, slot: dict[str, Any]) -> dict[
     }
 
 
+def _apply_platform_datetime(entry: dict[str, Any], value: Any) -> None:
+    next_dt = _event_datetime(value)
+    if next_dt is not None:
+        if next_dt != entry.get("last_valid_date_time"):
+            entry["user_dismissed"] = False
+        entry["last_valid_date_time"] = next_dt
+    entry["date_time"] = next_dt
+
+
 def apply_platform_field(
     slots: dict[tuple[str, int], dict[str, Any]], key: str, value: Any
 ) -> bool:
@@ -155,6 +225,8 @@ def apply_platform_field(
     if not parsed:
         return False
     inst, slot_n, field = parsed
+    if not _valid_platform_value(field, value):
+        return False
     entry = slots.setdefault(
         (inst, slot_n),
         {
@@ -162,7 +234,9 @@ def apply_platform_field(
             "device_name": None,
             "service": None,
             "date_time": None,
+            "last_valid_date_time": None,
             "notif_type": None,
+            "push_type_known": False,
             "active": None,
             "acknowledged": None,
             "silenced": None,
@@ -177,15 +251,16 @@ def apply_platform_field(
     elif field == "Service":
         entry["service"] = _as_str(value)
     elif field == "DateTime":
-        next_dt = _as_i64(value)
-        if next_dt is not None and next_dt != entry.get("date_time"):
-            entry["user_dismissed"] = False
-        entry["date_time"] = next_dt
+        _apply_platform_datetime(entry, value)
     elif field == "Type":
+        # OS pushes require an explicit numeric Type; preserve banner coercion.
+        entry["push_type_known"] = (
+            isinstance(value, (int, float)) and not isinstance(value, bool) and value in (0, 1, 2)
+        )
         entry["notif_type"] = _as_i64(value)
     elif field == "Active":
         entry["active"] = _as_bool(value)
-        if entry["active"] is False:
+        if entry["active"] is False and before.get("active") is True:
             entry["user_dismissed"] = False
     elif field == "Acknowledged":
         entry["acknowledged"] = _as_bool(value)
@@ -219,12 +294,14 @@ def sync_platform_map(
         for key, slot in slots.items()
         if slot.get("user_dismissed")
     }
-    prev_dates = {key: slot.get("date_time") for key, slot in slots.items()}
+    prev_dates = {key: slot.get("last_valid_date_time") for key, slot in slots.items()}
     slots.clear()
     for key, raw in platform_leaves.items():
         value = raw.get("value") if isinstance(raw, dict) and "value" in raw else raw
         apply_platform_field(slots, key, value)
     for key, slot in slots.items():
+        if slot.get("date_time") is None:
+            slot["last_valid_date_time"] = prev_dates.get(key)
         if not prev_dismissed.get(key):
             continue
         # Fresh event (DateTime changed) clears sticky dismiss — apply_platform_field
@@ -239,12 +316,14 @@ def sync_platform_map(
 
 def parse_alarm_leaf_key(service_bucket: str, key: str) -> tuple[str, str] | None:
     """Parse ``<inst>/Alarms/<Name>`` under battery/vebus → (service_id, alarm_name)."""
+    if not isinstance(key, str):
+        return None
     parts = key.split("/")
     if len(parts) < 3 or parts[1] != "Alarms":
         return None
     inst = parts[0]
     alarm_name = "/".join(parts[2:])
-    if not alarm_name:
+    if not inst or not alarm_name:
         return None
     return f"{service_bucket}_{inst}", alarm_name
 
@@ -274,18 +353,76 @@ def alarm_notification(
 def mqtt_sync_platform_from_snapshot(ms: Any, platform_leaves: dict[str, Any]) -> bool:
     """IGW: rebuild platform banners from snapshot ``platform`` map."""
     if not isinstance(platform_leaves, dict):
-        platform_leaves = {}
-    if platform_leaves:
-        ms._platform_seen = True
-    before = [n for n in ms.notifications if str(n.get("id", "")).startswith("victron-platform-")]
+        # A corrupt bucket cannot prove that an event or its dismissal disappeared.
+        return False
+    before = list(ms.notifications)
     visible = sync_platform_map(ms._platform_slots, platform_leaves)
+    if ms._platform_slots:
+        _activate_platform(ms)
     ms.notifications = [
         n for n in ms.notifications if not str(n.get("id", "")).startswith("victron-platform-")
     ]
     for n in visible:
         mqtt_upsert_notification(ms, n)
-    after = [n for n in ms.notifications if str(n.get("id", "")).startswith("victron-platform-")]
-    return before != after
+    return before != ms.notifications
+
+
+def _is_raw_alarm(notification: dict[str, Any]) -> bool:
+    return str(notification.get("id", "")).startswith(("victron-N/", "victron-alarm-"))
+
+
+def _activate_platform(ms: Any) -> None:
+    """A real platform leaf replaces raw fallback banners, not controller history."""
+    ms._platform_seen = True
+    ms.notifications = [item for item in ms.notifications if not _is_raw_alarm(item)]
+
+
+def mqtt_clear_native_state(ms: Any) -> None:
+    """Retire live slot fields while keeping only local dismissal identities."""
+    ms._platform_slots = {
+        key: {"user_dismissed": True, "last_valid_date_time": entry.get("last_valid_date_time")}
+        for key, entry in ms._platform_slots.items()
+        if entry.get("user_dismissed")
+    }
+    ms._platform_seen = False
+    ms._alarm_values.clear()
+    ms.notifications = [
+        item
+        for item in ms.notifications
+        if not _is_raw_alarm(item) and not str(item.get("id", "")).startswith("victron-platform-")
+    ]
+
+
+def _sync_alarm_leaf(
+    ms: Any, bucket: str, key: str, raw: Any, pretty_service, pretty_alarm
+) -> bool:
+    parsed = parse_alarm_leaf_key(bucket, key)
+    if not parsed:
+        return False
+    service_id, alarm_name = parsed
+    value_raw = raw.get("value") if isinstance(raw, dict) and "value" in raw else raw
+    value = alarm_value(value_raw)
+    if value is None:
+        return False
+    topic = f"igw/{bucket}/{key}"
+    prev = ms._alarm_values.get(topic, 0)
+    if prev == value:
+        return False
+    ms._alarm_values[topic] = value
+    nid = f"victron-alarm-{service_id}-{alarm_name}"
+    if value not in (1, 2):
+        return mqtt_remove_notification_id(ms, nid)
+    notif = alarm_notification(
+        service_id,
+        alarm_name,
+        value,
+        pretty_service=pretty_service,
+        pretty_alarm=pretty_alarm,
+    )
+    if notif:
+        ms.push_notification(notif)
+        return True
+    return False
 
 
 def mqtt_sync_alarms_from_snapshot(
@@ -295,39 +432,39 @@ def mqtt_sync_alarms_from_snapshot(
     if ms._platform_seen:
         return False
     changed = False
+    present = set()
     for bucket in ("battery", "vebus"):
-        leaves = snap.get(bucket) or {}
+        leaves = snap.get(bucket, {})
         if not isinstance(leaves, dict):
+            present.update(
+                topic for topic in ms._alarm_values if topic.startswith(f"igw/{bucket}/")
+            )
             continue
         for key, raw in leaves.items():
-            parsed = parse_alarm_leaf_key(bucket, key)
-            if not parsed:
-                continue
-            service_id, alarm_name = parsed
-            value_raw = raw.get("value") if isinstance(raw, dict) and "value" in raw else raw
-            try:
-                value = int(float(value_raw))
-            except (TypeError, ValueError):
-                value = 0
-            topic = f"igw/{bucket}/{key}"
-            prev = ms._alarm_values.get(topic, 0)
-            if prev == value:
-                continue
-            ms._alarm_values[topic] = value
-            nid = f"victron-alarm-{service_id}-{alarm_name}"
-            if value not in (1, 2):
-                changed = mqtt_remove_notification_id(ms, nid) or changed
-                continue
-            notif = alarm_notification(
-                service_id,
-                alarm_name,
-                value,
-                pretty_service=pretty_service,
-                pretty_alarm=pretty_alarm,
+            if parse_alarm_leaf_key(bucket, key) is not None:
+                present.add(f"igw/{bucket}/{key}")
+            changed = (
+                _sync_alarm_leaf(ms, bucket, key, raw, pretty_service, pretty_alarm) or changed
             )
-            if notif:
-                ms.push_notification(notif)
-                changed = True
+    return _prune_snapshot_alarms(ms, present) or changed
+
+
+def _prune_snapshot_alarms(ms: Any, present: set[str]) -> bool:
+    """An IGW snapshot is complete: absent raw alarm leaves no longer own banners."""
+    changed = False
+    stale = [
+        topic for topic in ms._alarm_values if topic.startswith("igw/") and topic not in present
+    ]
+    for topic in stale:
+        del ms._alarm_values[topic]
+        _, bucket, key = topic.split("/", 2)
+        parsed = parse_alarm_leaf_key(bucket, key)
+        if parsed is not None:
+            service_id, alarm_name = parsed
+            changed = (
+                mqtt_remove_notification_id(ms, f"victron-alarm-{service_id}-{alarm_name}")
+                or changed
+            )
     return changed
 
 
@@ -336,26 +473,25 @@ def mqtt_handle_platform_notification(ms: Any, topic: str, payload: bytes) -> bo
     import json
 
     parts = topic.split("/")
-    if len(parts) < 7 or parts[2] != "platform" or parts[4] != "Notifications":
+    if len(parts) != 7 or parts[0] != "N" or parts[2] != "platform":
         return False
-    inst = parts[3]
+    key = "/".join(parts[3:])
+    parsed = parse_platform_leaf_key(key)
+    if parsed is None:
+        return False
+    field = parsed[2]
+    parse_float = float if field in {"Description", "DeviceName", "Service"} else exact_json_number
     try:
-        slot_n = int(parts[5])
+        raw = json.loads(payload.decode(), parse_float=parse_float) if payload else None
     except ValueError:
         return False
-    field = parts[6]
-    key = f"{inst}/Notifications/{slot_n}/{field}"
-    try:
-        raw = json.loads(payload.decode())
-    except (ValueError, UnicodeDecodeError):
+    if isinstance(raw, dict) and "value" not in raw:
         return False
     value = raw.get("value") if isinstance(raw, dict) else raw
-    ms._platform_seen = True
-    before_ids = {
-        n.get("id")
-        for n in ms.notifications
-        if str(n.get("id", "")).startswith("victron-platform-")
-    }
+    if not _valid_platform_value(field, value):
+        return False
+    before = list(ms.notifications)
+    _activate_platform(ms)
     apply_platform_field(ms._platform_slots, key, value)
     visible = notifications_from_platform_slots(ms._platform_slots)
     ms.notifications = [
@@ -363,12 +499,9 @@ def mqtt_handle_platform_notification(ms: Any, topic: str, payload: bytes) -> bo
     ]
     for n in visible:
         mqtt_upsert_notification(ms, n)
-    after_ids = {
-        n.get("id")
-        for n in ms.notifications
-        if str(n.get("id", "")).startswith("victron-platform-")
-    }
-    return before_ids != after_ids
+    # Fields arrive separately: DateTime/body updates must reach browsers even
+    # when the slot's id and visibility have not changed.
+    return before != ms.notifications
 
 
 def mqtt_dismiss_notification(ms: Any, nid: str) -> bool:

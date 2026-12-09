@@ -19,11 +19,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 
 import httpx
 
-from . import config
+from . import config, controller_commands, notifications
+from .tls_policy import httpx_client
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +40,8 @@ StartupSource = Literal["mqtt", "igw", "none"]
 # Exclusive live path selected at startup (and updated on dual-path failover).
 _active_source: StartupSource = "none"
 _dual_path: bool = False
+_source_generation = 0
+_ess_command_tasks: set[asyncio.Task] = set()
 
 
 def gateway_configured() -> bool:
@@ -53,6 +57,7 @@ def mqtt_configured() -> bool:
 def set_active_source(source: StartupSource, *, dual_path: bool = False) -> None:
     """Record the exclusive live path (commands/ack follow this)."""
     global _active_source, _dual_path
+    invalidate_ess_commands()
     _active_source = source
     _dual_path = dual_path and source in ("mqtt", "igw")
 
@@ -60,6 +65,33 @@ def set_active_source(source: StartupSource, *, dual_path: bool = False) -> None
 def active_source() -> StartupSource:
     """Currently selected exclusive data source."""
     return _active_source
+
+
+def source_generation() -> int:
+    return _source_generation
+
+
+def invalidate_ess_commands() -> None:
+    global _source_generation
+    _source_generation += 1
+    for task in tuple(_ess_command_tasks):
+        task.cancel()
+
+
+async def run_ess_selection(generation: int, operation: Callable[[], Awaitable[None]]) -> None:
+    """Cancel an in-flight command check/write when its source is replaced."""
+    if generation != _source_generation:
+        raise ValueError("Connection changed before ESS selection")
+    task = asyncio.create_task(operation())
+    _ess_command_tasks.add(task)
+    try:
+        result = (await asyncio.gather(task, return_exceptions=True))[0]
+        if generation != _source_generation:
+            raise ValueError("Connection changed during command dispatch") from None
+        if isinstance(result, BaseException):
+            raise result
+    finally:
+        _ess_command_tasks.discard(task)
 
 
 def dual_path_enabled() -> bool:
@@ -95,17 +127,15 @@ def choose_startup_source(
     return "none"
 
 
-async def probe_mqtt_reachable(timeout: float = MQTT_PROBE_TIMEOUT_SECS) -> bool:
+async def probe_mqtt_reachable() -> bool:
     """True when ``MQTT_HOST:MQTT_PORT`` accepts a TCP connection."""
     host = (config.MQTT_HOST or "").strip()
     if not host:
         return False
     port = int(config.MQTT_PORT or 1883)
     try:
-        _reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(host, port),
-            timeout=timeout,
-        )
+        async with asyncio.timeout(MQTT_PROBE_TIMEOUT_SECS):
+            _reader, writer = await asyncio.open_connection(host, port)
     except Exception as e:  # pylint: disable=broad-except
         logger.debug("MQTT probe %s:%s failed: %s", host, port, e)
         return False
@@ -123,22 +153,38 @@ def apply_snapshot(ms: Any, snap: dict[str, Any]) -> None:
 
     ``ms`` is an MqttState (duck-typed to avoid circular imports).
     """
+    capabilities = snap.get("capabilities")
+    ms.gateway_capabilities = capabilities if isinstance(capabilities, dict) else {}
+    # Older gateways omit this field; omission must not erase a controller
+    # observation. New gateways explicitly send null for absent/stale state.
+    if "inverter" in snap:
+        if isinstance(snap["inverter"], dict):
+            # This is a complete retained controller object, not a slim tick.
+            ms.clear_daemon_state()
+            ms._merge_daemon_state(snap["inverter"])
+        elif snap["inverter"] is None:
+            ms.clear_daemon_state()
+    if ms.gateway_capabilities.get("setpoint_override") is not True:
+        ms.current_state["setpoint_override"] = None
+        ms._setpoint_override_observed_at = None
     ms.replace_cerbo_snapshot(snap)
 
     # Alert banners (desktop parity): Venus-platform GUIv2 slots from IGW
     # ``platform`` leaves; Alarms/* fallback when platform never seen.
-    platform = snap.get("platform") or {}
+    platform = snap.get("platform", {})
     if hasattr(ms, "sync_platform_from_snapshot"):
-        ms.sync_platform_from_snapshot(platform if isinstance(platform, dict) else {})
+        ms.sync_platform_from_snapshot(platform)
     if hasattr(ms, "sync_alarms_from_snapshot"):
         ms.sync_alarms_from_snapshot(snap)
 
 
 def build_headers() -> dict[str, str]:
     """CF Access service-token + optional GATEWAY_API_TOKEN bearer."""
+    config.validate_gateway_url(config.GATEWAY_URL)
     headers = {"User-Agent": "inverter-dashboard/gateway"}
-    cid = (config.GATEWAY_ACCESS_CLIENT_ID or "").strip()
-    csec = (config.GATEWAY_ACCESS_CLIENT_SECRET or "").strip()
+    cid, csec = config.validate_gateway_access_pair(
+        config.GATEWAY_ACCESS_CLIENT_ID or "", config.GATEWAY_ACCESS_CLIENT_SECRET or ""
+    )
     if cid:
         headers["CF-Access-Client-Id"] = cid
     if csec:
@@ -149,28 +195,105 @@ def build_headers() -> dict[str, str]:
     return headers
 
 
+def _fractional_notification_keys(bucket: str, leaves: dict[str, Any]) -> list[str]:
+    keys = []
+    numeric_fields = {"DateTime", "Type", "Active", "Acknowledged", "Silenced"}
+    for key, raw in leaves.items():
+        value = raw.get("value") if isinstance(raw, dict) else raw
+        if not isinstance(value, float):
+            continue
+        if bucket == "platform":
+            parsed = notifications.parse_platform_leaf_key(key)
+            selected = parsed is not None and parsed[2] in numeric_fields
+        else:
+            selected = notifications.parse_alarm_leaf_key(bucket, key) is not None
+        if selected:
+            keys.append(key)
+    return keys
+
+
+def _preserve_notification_numbers(data: dict[str, Any], response: httpx.Response) -> None:
+    selected = {}
+    for bucket in ("platform", "battery", "vebus"):
+        leaves = data.get(bucket)
+        if isinstance(leaves, dict):
+            keys = _fractional_notification_keys(bucket, leaves)
+            if keys:
+                selected[bucket] = keys
+    if not selected:
+        return
+    # Only notification leaves require exact enum/time validation. The rest of
+    # the snapshot must keep ordinary JSON numbers, not Decimal objects/strings.
+    exact = response.json(parse_float=notifications.exact_json_number)
+    for bucket, keys in selected.items():
+        for key in keys:
+            if isinstance(data[bucket][key], dict):
+                data[bucket][key]["value"] = exact[bucket][key]["value"]
+            else:
+                data[bucket][key] = exact[bucket][key]
+
+
 async def fetch_snapshot(client: httpx.AsyncClient) -> dict[str, Any]:
     """GET /v1/snapshot; raises httpx.HTTPStatusError on non-2xx."""
-    base = config.GATEWAY_URL.rstrip("/")
+    base = config.validate_gateway_url(config.GATEWAY_URL)
     url = f"{base}/v1/snapshot"
-    resp = await client.get(url, headers=build_headers())
+    # HTTPX's read timeout measures silence between chunks. A continuously
+    # trickling response must also release the poller within one request budget.
+    deadline = asyncio.timeout(REQUEST_TIMEOUT_SECS)
+    try:
+        async with deadline:
+            resp = await client.get(url, headers=build_headers(), follow_redirects=False)
+    except TimeoutError as error:
+        if deadline.expired():
+            raise TimeoutError(
+                f"IGW snapshot exceeded {REQUEST_TIMEOUT_SECS:g}s overall deadline"
+            ) from error
+        raise
     resp.raise_for_status()
     data = resp.json()
     if not isinstance(data, dict):
         raise TypeError("gateway snapshot is not a JSON object")
+    _preserve_notification_numbers(data, resp)
     return data
 
 
-async def post_command(name: str, body: dict[str, Any] | None = None) -> None:
+async def post_command(
+    name: str,
+    body: dict[str, Any] | None = None,
+    *,
+    expected_generation: int | None = None,
+    before_send: Callable[[], None] | None = None,
+) -> None:
     """POST /v1/commands/{name} (whitelist only on the gateway)."""
-    base = config.GATEWAY_URL.rstrip("/")
+    base = config.validate_gateway_url(config.GATEWAY_URL)
     url = f"{base}/v1/commands/{name.strip('/')}"
-    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT_SECS) as client:
-        resp = await client.post(url, headers=build_headers(), json=body or {})
+    headers = build_headers()
+    async with _new_gateway_client() as client:
+        if expected_generation is not None and expected_generation != _source_generation:
+            raise ValueError("Connection changed before ESS selection")
+        if before_send is not None:
+            before_send()
+        if name in ("setpoint_override", "electricity_tariff"):
+            headers["Content-Type"] = "application/json"
+            resp = await client.post(
+                url,
+                headers=headers,
+                content=controller_commands.encode_body(body or {}).encode("utf-8"),
+                follow_redirects=False,
+            )
+        else:
+            resp = await client.post(url, headers=headers, json=body or {}, follow_redirects=False)
         resp.raise_for_status()
 
 
-async def gateway_poll_loop(app_state, mqtt_state_emit, status_emit=None) -> None:
+def _new_gateway_client() -> httpx.AsyncClient:
+    """Keep TLS verification and redirect refusal explicit for every IGW operation."""
+    return httpx_client(timeout=REQUEST_TIMEOUT_SECS, follow_redirects=False)
+
+
+async def gateway_poll_loop(
+    app_state, mqtt_state_emit, status_emit=None, *, is_current=lambda: True
+) -> None:
     """Background poller: fetch snapshot → apply → emit.
 
     ``app_state`` is the server AppState duck-type (gateway_* / mqtt_connected).
@@ -179,13 +302,17 @@ async def gateway_poll_loop(app_state, mqtt_state_emit, status_emit=None) -> Non
     """
     delay = max(config.GATEWAY_POLL_INTERVAL, 0.5)
     logged_ok = False
-    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT_SECS) as client:
-        while True:
+    async with _new_gateway_client() as client:
+        while is_current():
             try:
                 snap = await fetch_snapshot(client)
+                if not is_current():
+                    return
                 app_state.gateway_connected = True
-                app_state.mqtt_connected = True
+                app_state.mqtt_connected = False
                 await mqtt_state_emit(snap)
+                if not is_current():
+                    return
                 app_state.gateway_polls += 1
                 if not logged_ok:
                     logger.info(
@@ -198,15 +325,21 @@ async def gateway_poll_loop(app_state, mqtt_state_emit, status_emit=None) -> Non
                 logger.info("IGW poller stopped")
                 raise
             except Exception as e:  # pylint: disable=broad-except
-                app_state.gateway_errors += 1
-                was = app_state.gateway_connected
-                app_state.gateway_connected = False
-                app_state.mqtt_connected = False
+                if not is_current():
+                    return
                 logged_ok = False
-                if was:
-                    logger.warning("IGW poll failed: %s", e)
-                    if status_emit is not None:
-                        await status_emit()
-                else:
-                    logger.debug("IGW poll failed: %s", e)
+                await _report_gateway_failure(app_state, status_emit, e)
             await asyncio.sleep(delay)
+
+
+async def _report_gateway_failure(app_state, status_emit, error) -> None:
+    app_state.gateway_errors += 1
+    was = app_state.gateway_connected
+    app_state.gateway_connected = False
+    app_state.mqtt_connected = False
+    if was:
+        logger.warning("IGW poll failed: %s", error)
+        if status_emit is not None:
+            await status_emit()
+    else:
+        logger.debug("IGW poll failed: %s", error)

@@ -6,15 +6,15 @@
 # =============================================================================
 # Digest pin of python:3.14-alpine — MUST stay an Alpine variant: this image
 # uses apk and musl. A Debian (trixie/bookworm) digest breaks the build with
-# "apk: not found" (PRs #92, #104). Dependabot updates for this image are
-# locked in .github/dependabot.yml; to bump, resolve a fresh digest of the
+# "apk: not found" (PRs #92, #104). Automated updates for this image are
+# disabled in renovate.json; to bump, resolve a fresh digest of the
 # `python:3.14-alpine` tag only and verify /etc/os-release says alpine.
 FROM python@sha256:05b2b8b732ecd268fee8727a369f936f022d1321b59befd13c30ede22769dcdc AS builder
 
 WORKDIR /app
 
 # Install uv for fast, reproducible dependency resolution
-COPY --from=ghcr.io/astral-sh/uv@sha256:ba4857bf2a068e9bc0e64eed8563b065908a4cd6bfb66b531a9c424c8e25e142 /uv /usr/local/bin/uv
+COPY --from=ghcr.io/astral-sh/uv@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af /uv /usr/local/bin/uv
 
 # Install build dependencies only (removed at runtime). Required because not
 # all dependencies ship prebuilt cp314 musllinux wheels, so some must be
@@ -23,6 +23,8 @@ RUN apk add --no-cache gcc libffi-dev musl-dev
 
 # Copy only what's needed for package installation with pyproject.toml
 COPY pyproject.toml uv.lock VERSION ./
+# Reviewed source-identical wheel preserves the no-source-build dependency policy.
+COPY vendor/http-ece/http_ece-1.2.1-py2.py3-none-any.whl ./vendor/http-ece/
 COPY src ./src
 # Package-data looks for VERSION next to the module in non-editable installs.
 RUN cp VERSION src/inverter_dashboard/VERSION

@@ -12,26 +12,34 @@ HA outages. HA mirrors from older configurations cannot replace these values.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import math
 import os
 import sys
+import time
 from typing import Any
 from urllib.parse import quote
 
 import httpx
 
+from . import controller_commands
 from .cerbo import CERBO_OWNED_KEYS
 from .config import HA_POLL_TIMEOUT, HA_REQUEST_TIMEOUT
+from .tls_policy import httpx_client
 
 logger = logging.getLogger(__name__)
 
+# Largest integer that the browser can represent exactly in a JSON number.
+MAX_DURATION_SECONDS = 2**53 - 1
+
 _configured = False
 _url = ""
-_token = ""
+# Empty/unconfigured value or placeholder sentinel; not a usable embedded credential.
+_token = ""  # nosec B105
 _direct = False
 _poll_interval = 12.0
+_overlay_observed_at: float | None = None
+_overlay_observed_monotonic: float | None = None
 
 _boolean_entities: dict[str, str] = {}
 _switch_entities: dict[str, str] = {}
@@ -65,13 +73,19 @@ CONTROL_FLAG_KEYS = frozenset(
 )
 _MQTT_OWNED_KEYS = (
     CERBO_OWNED_KEYS
+    | controller_commands.SERVER_FIELDS
     | CONTROL_FLAG_KEYS
     | frozenset(
         {
             "booleans",
             "features",
             "ess_mode",
+            "ess_mode_observed_at",
+            "ess_mode_controls_available",
             "dry_run",
+            "setpoint_override",
+            "grid_backup",
+            "grid_using_backup",
             "daily_stats",
             "solar_forecast",
             "limits",
@@ -103,7 +117,7 @@ def _ha_owns_field(key: str, entity: str = "") -> bool:
     return (
         isinstance(entity, str)
         and key not in _MQTT_OWNED_KEYS
-        and entity.rsplit(".", 1)[-1] not in CONTROL_FLAG_KEYS
+        and entity.strip().removeprefix("input_boolean.") not in CONTROL_FLAG_KEYS
     )
 
 
@@ -143,6 +157,8 @@ def _switch_entity_from_sequence(val: tuple | list) -> tuple[str | None, str | N
 
 def _switch_entity_from_dict(val: dict) -> tuple[str | None, str | None]:
     """Extract (entity, label) from a dict-style value."""
+    if val.get("enabled") is False:
+        return None, None
     eid = val.get("entity") or val.get("id") or val.get("entity_id")
     lab = val.get("label") or val.get("short") or val.get("name")
     entity = str(eid).strip() if eid else None
@@ -167,8 +183,15 @@ def _parse_ha_switch_entities(raw: Any) -> tuple[dict[str, str], dict[str, str]]
     embedded_labels: dict[str, str] = {}
     if not raw or not isinstance(raw, dict):
         return entities, embedded_labels
-    for state_key, val in raw.items():
-        if not state_key:
+
+    def order(item):
+        value = item[1]
+        rank = value.get("order", 0) if isinstance(value, dict) else 0
+        return rank if isinstance(rank, int) and not isinstance(rank, bool) else 0
+
+    # Python's stable sort retains configuration order when ranks are equal.
+    for state_key, val in sorted(raw.items(), key=order):
+        if not isinstance(state_key, str) or not state_key:
             continue
         entity, label = _switch_entity_from_value(val)
         if entity:
@@ -179,24 +202,27 @@ def _parse_ha_switch_entities(raw: Any) -> tuple[dict[str, str], dict[str, str]]
 
 
 def _sensor_state_to_seconds(raw: str | None) -> int:
-    """Parse HA sensor state to seconds for dashboard timers (matches inverter-control numeric / HH:MM:SS)."""
-    if raw in (None, "unavailable", "unknown", "None", ""):
+    """Parse bounded, nonnegative seconds or MM:SS / HH:MM:SS timer values."""
+    numeric = _parse_numeric_state(raw)
+    if numeric is not None:
+        return int(numeric) if 0 <= numeric <= MAX_DURATION_SECONDS else 0
+    parts = str(raw).strip().split(":")
+    if len(parts) not in (2, 3) or any(
+        not part.isascii() or not part.isdecimal() for part in parts
+    ):
         return 0
     try:
-        return int(float(raw))
-    except (ValueError, TypeError):
-        pass
-    parts = str(raw).split(":")
-    try:
-        if len(parts) == 3:
-            h, m, s = int(parts[0]), int(parts[1]), int(parts[2])
-            return h * 3600 + m * 60 + s
-        if len(parts) == 2:
-            m, s = int(parts[0]), int(parts[1])
-            return m * 60 + s
-    except (ValueError, TypeError):
-        pass
-    return 0
+        values = [int(part) for part in parts]
+    except ValueError:
+        return 0
+    if any(value >= 60 for value in values[1:]):
+        return 0
+    total = 0
+    for value in values:
+        total = total * 60 + value
+        if total > MAX_DURATION_SECONDS:
+            return 0
+    return total
 
 
 def _boolish(raw: str | None) -> bool:
@@ -210,7 +236,8 @@ def _parse_numeric_state(raw: str | None) -> float | None:
     if raw in (None, "unavailable", "unknown", "None", ""):
         return None
     try:
-        return float(raw)
+        value = float(raw)
+        return value if math.isfinite(value) else None
     except (ValueError, TypeError):
         return None
 
@@ -222,10 +249,8 @@ def _appliance_field_value(state_key: str, entity_id: str, raw: str | None) -> A
         return _boolish(raw)
     if domain == "sensor":
         if state_key.endswith("_power"):
-            try:
-                return float(raw or 0) > 1.0
-            except (ValueError, TypeError):
-                return _boolish(raw)
+            value = _parse_numeric_state(raw)
+            return value > 1.0 if value is not None else _boolish(raw)
         return _sensor_state_to_seconds(raw)
     return False
 
@@ -273,7 +298,8 @@ def load_config():
     _sensor_entities = dict(getattr(sc, "HA_SENSOR_ENTITIES", {}) or {})
     _filtered_entities = dict(getattr(sc, "HA_FILTERED_ENTITIES", {}) or {})
 
-    _configured = bool(_url and _token and _token != "REPLACE_WITH_LONG_LIVED_ACCESS_TOKEN")
+    # Empty/unconfigured value or placeholder sentinel; not a usable embedded credential.
+    _configured = bool(_url and _token and _token != "REPLACE_WITH_LONG_LIVED_ACCESS_TOKEN")  # nosec B105
     if _direct and not _configured:
         logger.warning(
             "HA_DIRECT_CONTROLS enabled but HA_URL/HA_TOKEN not set — falling back to MQTT"
@@ -287,7 +313,8 @@ def override_credentials(url: str | None = None, token: str | None = None) -> No
         _url = url.rstrip("/")
     if token:
         _token = token
-    _configured = bool(_url and _token and _token != "REPLACE_WITH_LONG_LIVED_ACCESS_TOKEN")
+    # Empty/unconfigured value or placeholder sentinel; not a usable embedded credential.
+    _configured = bool(_url and _token and _token != "REPLACE_WITH_LONG_LIVED_ACCESS_TOKEN")  # nosec B105
 
 
 def is_direct_mode() -> bool:
@@ -304,7 +331,7 @@ def _default_switch_label(state_key: str) -> str:
 def home_buttons_ui() -> list[dict[str, Any]]:
     """Home card buttons: one row per HA_SWITCH_ENTITIES entry (order preserved)."""
     rows = []
-    for state_key, entity_id in _switch_entities.items():
+    for state_key, entity_id in _ha_fields(_switch_entities):
         label = _switch_labels.get(state_key) or _default_switch_label(state_key)
         btn_id = state_key.replace("_", "-")
         rows.append(
@@ -320,9 +347,19 @@ def home_buttons_ui() -> list[dict[str, Any]]:
 
 def ui_config_patch() -> dict[str, Any]:
     """Partial ui_config from local_config (merged into WebSocket payloads)."""
-    if not _switch_entities:
-        return {}
+    # An empty operator list must also clear legacy buttons in upstream MQTT state.
     return {"home_buttons": home_buttons_ui()}
+
+
+def _home_switch_state(raw: str | None) -> bool | None:
+    """Unknown or unavailable Home state is not an observed off state."""
+    if isinstance(raw, str):
+        value = raw.strip().lower()
+        if value in ("on", "true", "yes", "1"):
+            return True
+        if value in ("off", "false", "no", "0"):
+            return False
+    return None
 
 
 def is_toggle_allowed(entity_id: str) -> bool:
@@ -337,8 +374,25 @@ def is_toggle_allowed(entity_id: str) -> bool:
 
 def replace_overlay(data: dict[str, Any]) -> None:
     """Replace HA overlay (used after successful poll or toggle refresh)."""
-    global _overlay
+    global _overlay, _overlay_observed_at, _overlay_observed_monotonic
     _overlay = data
+    connected = data.get("ha_direct_connected") is True
+    _overlay_observed_at = time.time() if connected else None
+    _overlay_observed_monotonic = time.monotonic() if connected else None
+
+
+def controls_available() -> bool:
+    return (
+        is_direct_mode()
+        and _overlay.get("ha_direct_connected") is True
+        and _overlay_observed_monotonic is not None
+        and 0 <= time.monotonic() - _overlay_observed_monotonic <= 30
+    )
+
+
+def require_live_controls() -> None:
+    if not controls_available():
+        raise ValueError("Wait for fresh direct Home Assistant telemetry")
 
 
 def _ha_headers() -> dict:
@@ -353,7 +407,7 @@ def _get_http_client() -> httpx.AsyncClient:
     """Get or create a shared async HTTP client."""
     global _http_client
     if _http_client is None or _http_client.is_closed:
-        _http_client = httpx.AsyncClient(timeout=HA_REQUEST_TIMEOUT)
+        _http_client = httpx_client(timeout=HA_REQUEST_TIMEOUT)
     return _http_client
 
 
@@ -367,6 +421,8 @@ async def _ha_request(
     if not _configured:
         return None
     client = _get_http_client()
+    if method == "POST":
+        require_live_controls()
     try:
         async with asyncio.timeout(HA_REQUEST_TIMEOUT):
             resp = await client.request(
@@ -381,30 +437,58 @@ async def _ha_request(
         return None
 
 
-async def _get_state(client: httpx.AsyncClient, headers: dict, entity_id: str) -> str | None:
-    """GET /api/states/{entity_id} → state string."""
-    safe = quote(entity_id, safe="")
+def _finite_json_float(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError("Non-finite Home Assistant value")
+    return value
+
+
+def _reject_json_constant(_raw: str) -> None:
+    raise ValueError("Non-finite Home Assistant value")
+
+
+def _decode_state_document(response: httpx.Response) -> dict:
+    """Reject malformed upstream data through the existing poll-failure path."""
     try:
-        r = await client.get(f"{_url}/api/states/{safe}", headers=headers)
-        if r.status_code != 200:
-            return None
-        data = r.json()
-        return data.get("state")
-    except (httpx.HTTPError, json.JSONDecodeError):
+        data = response.json(
+            parse_float=_finite_json_float,
+            parse_constant=_reject_json_constant,
+        )
+    except ValueError as error:
+        raise httpx.DecodingError("Invalid Home Assistant state document") from error
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("state"), str)
+        or (data.get("attributes") is not None and not isinstance(data["attributes"], dict))
+    ):
+        raise httpx.DecodingError("Invalid Home Assistant state document")
+    return data
+
+
+async def _get_state(client: httpx.AsyncClient, headers: dict, entity_id: str) -> str | None:
+    """Read state; propagate connection failures so the entire poll is invalidated."""
+    safe = quote(entity_id, safe="")
+    r = await client.get(f"{_url}/api/states/{safe}", headers=headers)
+    if r.status_code == 404:
         return None
+    r.raise_for_status()
+    if r.status_code != 200:
+        return None
+    return _decode_state_document(r)["state"]
 
 
 async def _get_full_state(client: httpx.AsyncClient, headers: dict, entity_id: str) -> dict | None:
-    """GET /api/states/{entity_id} → full state doc (state + attributes) or None."""
+    """Read full state; a missing entity is optional, but a failed poll is not."""
     safe = quote(entity_id, safe="")
-    try:
-        r = await client.get(f"{_url}/api/states/{safe}", headers=headers)
-        if r.status_code != 200:
-            return None
-        doc = r.json()
-        return doc if isinstance(doc, dict) and "entity_id" in doc else None
-    except (httpx.HTTPError, json.JSONDecodeError):
+    r = await client.get(f"{_url}/api/states/{safe}", headers=headers)
+    if r.status_code == 404:
         return None
+    r.raise_for_status()
+    if r.status_code != 200:
+        return None
+    doc = _decode_state_document(r)
+    return doc if "entity_id" in doc else None
 
 
 def _friendly_name(doc: dict) -> str:
@@ -470,26 +554,37 @@ def _filtered_skeleton() -> dict[str, Any]:
     }
 
 
-def build_filtered_displays(docs: dict[str, dict | None], cfg: dict[str, Any]) -> dict[str, Any]:
-    """Map fetched HA state docs to the HaFilteredData display shape (pure; testable)."""
-    out = _filtered_skeleton()
+def _append_sensor_displays(docs: dict, cfg: dict, out: dict) -> None:
+    """Include configured sensors whose state document is available."""
     for eid in cfg.get("sensors") or []:
         doc = docs.get(eid)
         if doc:
             out["sensors"].append(_sensor_display(doc))
+
+
+def _append_number_displays(docs: dict, cfg: dict, out: dict) -> None:
+    """Include number controls with a valid display value."""
     for eid in cfg.get("numbers") or []:
         doc = docs.get(eid)
         if doc:
             disp = _number_display(doc)
             if disp:
                 out["numbers"].append(disp)
+
+
+def _append_cover_displays(docs: dict, cfg: dict, out: dict) -> None:
+    """Include covers with a known, available state."""
     for eid in cfg.get("covers") or []:
         doc = docs.get(eid)
-        if doc:
+        if doc and doc.get("state") not in (None, "unknown", "unavailable"):
             out["covers"].append(_cover_display(doc))
+
+
+def _append_media_player_displays(docs: dict, cfg: dict, out: dict) -> None:
+    """Include media players with a known, available state."""
     for eid in cfg.get("media_players") or []:
         doc = docs.get(eid)
-        if doc:
+        if doc and doc.get("state") not in (None, "unknown", "unavailable"):
             out["media_players"].append(
                 {
                     "entity_id": doc["entity_id"],
@@ -497,10 +592,24 @@ def build_filtered_displays(docs: dict[str, dict | None], cfg: dict[str, Any]) -
                     "state": str(doc.get("state") or ""),
                 }
             )
+
+
+def _append_scene_displays(docs: dict, cfg: dict, out: dict) -> None:
+    """Include scenes unless their state is explicitly unavailable."""
     for eid in cfg.get("scenes") or []:
         doc = docs.get(eid)
-        if doc:
+        if doc and doc.get("state") != "unavailable":
             out["scenes"].append({"entity_id": doc["entity_id"], "name": _friendly_name(doc)})
+
+
+def build_filtered_displays(docs: dict[str, dict | None], cfg: dict[str, Any]) -> dict[str, Any]:
+    """Map fetched HA state docs to the HaFilteredData display shape (pure; testable)."""
+    out = _filtered_skeleton()
+    _append_sensor_displays(docs, cfg, out)
+    _append_number_displays(docs, cfg, out)
+    _append_cover_displays(docs, cfg, out)
+    _append_media_player_displays(docs, cfg, out)
+    _append_scene_displays(docs, cfg, out)
     weather_eid = cfg.get("weather")
     wdoc = docs.get(weather_eid) if weather_eid else None
     if wdoc:
@@ -532,16 +641,16 @@ async def fetch_states_once() -> dict[str, Any]:
     out: dict[str, Any] = {"booleans": {}}
 
     try:
-        async with httpx.AsyncClient(timeout=HA_POLL_TIMEOUT) as client:
+        async with httpx_client(timeout=HA_POLL_TIMEOUT) as client:
             booleans = {}
             for key, eid in _ha_fields(_boolean_entities):
                 st = await _get_state(client, headers, eid)
-                booleans[key] = st == "on"
+                booleans[key] = _home_switch_state(st)
             out["booleans"] = booleans
 
             for key, eid in _ha_fields(_switch_entities):
                 st = await _get_state(client, headers, eid)
-                out[key] = st == "on"
+                out[key] = _home_switch_state(st)
 
             for key, eid in _ha_fields(_appliance_entities):
                 st = await _get_state(client, headers, eid)
@@ -574,10 +683,12 @@ def _apply_connected_overlay(merged: dict[str, Any], o: dict[str, Any]) -> None:
     booleans = dict(merged.get("booleans") or {})
     overlay_booleans = o.get("booleans") or {}
     for k, _ in _ha_fields(_boolean_entities):
-        booleans[k] = bool(overlay_booleans.get(k))
+        booleans[k] = overlay_booleans.get(k) if isinstance(overlay_booleans.get(k), bool) else None
     merged["booleans"] = booleans
     for k, _ in _ha_fields(_switch_entities):
         merged[k] = bool(o.get(k))
+        # Dynamic Home keys survive the state schema through its booleans map.
+        booleans[k] = o.get(k) if isinstance(o.get(k), bool) else None
     for k, _ in _ha_fields(_appliance_entities):
         if k in o:
             merged[k] = o[k]
@@ -592,10 +703,11 @@ def _apply_disconnected_overlay(merged: dict[str, Any]) -> None:
     """Fill merged dashboard state with safe defaults when HA is unreachable."""
     booleans = dict(merged.get("booleans") or {})
     for k, _ in _ha_fields(_boolean_entities):
-        booleans[k] = False
+        booleans[k] = None
     merged["booleans"] = booleans
     for k, _ in _ha_fields(_switch_entities):
         merged[k] = False
+        booleans[k] = None
     for k, _ in _ha_fields(_appliance_entities):
         merged[k] = _appliance_fallback(k)
 
@@ -605,6 +717,10 @@ def merge_overlay(base: dict[str, Any]) -> dict[str, Any]:
     merged = dict(base)
     merged.setdefault("booleans", {})
     if not is_direct_mode():
+        booleans = dict(merged.get("booleans") or {})
+        for key, _ in _ha_fields(_switch_entities):
+            booleans[key] = None
+        merged["booleans"] = booleans
         return merged
 
     o = _overlay
@@ -632,6 +748,7 @@ async def ha_poll_loop():
 
 async def call_turn(entity_id: str, turn_on: bool) -> bool:
     """Explicit turn_on / turn_off."""
+    require_live_controls()
     if not _configured:
         return False
 
@@ -648,6 +765,7 @@ async def call_turn(entity_id: str, turn_on: bool) -> bool:
 
 async def toggle_entity(entity_id: str) -> bool:
     """HA toggle service (no prior state required)."""
+    require_live_controls()
     if not _configured:
         return False
 
@@ -673,18 +791,39 @@ def domain_for_press(entity_id: str) -> str | None:
 
 async def press_entity(entity_id: str) -> bool:
     """Fire button.press."""
+    require_live_controls()
     resp = await _ha_request(
         "POST", "/api/services/button/press", json_body={"entity_id": entity_id}
     )
     return resp is not None and resp.status_code == 200
 
 
-async def perform_action(action: str, entity: str, payload: dict[str, Any]) -> bool:
-    """Dispatch configured rich HA controls through the direct HA connection."""
-    if not is_direct_mode():
-        raise ValueError("Direct Home Assistant controls are not enabled")
-    if not isinstance(entity, str) or not entity or entity.rsplit(".", 1)[-1] in CONTROL_FLAG_KEYS:
-        raise ValueError("A Home Assistant entity is required")
+def _number_action_value(payload: dict[str, Any]) -> int | float:
+    """Validate the value before constructing a number service request."""
+    value = payload.get("value")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError("Number value must be finite")
+    return value
+
+
+def _cover_action_position(payload: dict[str, Any]) -> int | float:
+    """Validate the position before constructing a cover service request."""
+    position = payload.get("position")
+    if (
+        isinstance(position, bool)
+        or not isinstance(position, (int, float))
+        or not math.isfinite(position)
+        or not 0 <= position <= 100
+        or int(position) != position
+    ):
+        raise ValueError("Cover position must be an integer from 0 to 100")
+    return position
+
+
+def _prepare_action(
+    action: str, entity: str, payload: dict[str, Any]
+) -> tuple[str, dict[str, Any], str]:
+    """Build the request for a configured entity and supported action."""
     domain = entity.split(".", 1)[0]
     body: dict[str, Any] = {"entity_id": entity}
     allowed = False
@@ -693,26 +832,12 @@ async def perform_action(action: str, entity: str, payload: dict[str, Any]) -> b
         allowed = domain in ("number", "input_number") and entity in _filtered_entities.get(
             "numbers", []
         )
-        value = payload.get("value")
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, (int, float))
-            or not math.isfinite(value)
-        ):
-            raise ValueError("Number value must be finite")
+        value = _number_action_value(payload)
         body["value"] = value
         service = "set_value"
     elif action == "set_cover_position":
         allowed = domain == "cover" and entity in _filtered_entities.get("covers", [])
-        position = payload.get("position")
-        if (
-            isinstance(position, bool)
-            or not isinstance(position, (int, float))
-            or not math.isfinite(position)
-            or not 0 <= position <= 100
-            or int(position) != position
-        ):
-            raise ValueError("Cover position must be an integer from 0 to 100")
+        position = _cover_action_position(payload)
         body["position"] = int(position)
         service = "set_cover_position"
     elif action == "media_player":
@@ -727,5 +852,36 @@ async def perform_action(action: str, entity: str, payload: dict[str, Any]) -> b
         service = "turn_on"
     if not allowed or not service:
         raise ValueError("Home Assistant action is not allowed for this entity")
+    return domain, body, service
+
+
+async def perform_action(action: str, entity: str, payload: dict[str, Any]) -> bool:
+    """Dispatch configured rich HA controls through the direct HA connection."""
+    if not is_direct_mode():
+        raise ValueError("Direct Home Assistant controls are not enabled")
+    require_live_controls()
+    if not isinstance(entity, str) or not entity or entity.rsplit(".", 1)[-1] in CONTROL_FLAG_KEYS:
+        raise ValueError("A Home Assistant entity is required")
+    domain, body, service = _prepare_action(action, entity, payload)
+    section = {
+        "number_set": "numbers",
+        "set_cover_position": "covers",
+        "media_player": "media_players",
+        "scene_activate": "scenes",
+    }[action]
+    displays = (_overlay.get("ha_filtered") or {}).get(section) or []
+    observed = next((item for item in displays if item.get("entity_id") == entity), None)
+    if observed is None:
+        raise ValueError("Home Assistant entity is currently unavailable")
+    if action == "number_set":
+        minimum, maximum = observed.get("min"), observed.get("max")
+        if (
+            any(
+                type(bound) not in (int, float) or not math.isfinite(bound)
+                for bound in (minimum, maximum)
+            )
+            or not minimum <= body["value"] <= maximum
+        ):
+            raise ValueError("Number value is outside the current entity range")
     response = await _ha_request("POST", f"/api/services/{domain}/{service}", json_body=body)
     return response is not None and response.status_code == 200

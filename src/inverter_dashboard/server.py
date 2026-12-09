@@ -14,31 +14,51 @@ import fnmatch
 import json
 import logging
 import os
+import ssl
+import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import uvicorn
-from aiomqtt import Client, MqttError, TLSParameters
-from fastapi import FastAPI, HTTPException, Request, WebSocket
+from aiomqtt import Client, MqttError
+from fastapi import FastAPI, HTTPException, Request, Response, WebSocket
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import config, gateway, ha_client, notifications, settings_store, websocket_handler
+from . import (
+    config,
+    controller_commands,
+    ess_mode,
+    gateway,
+    ha_client,
+    notifications,
+    settings_store,
+    websocket_handler,
+)
 from .cerbo import (
     CERBO_KINDS,
     CERBO_OWNED_KEYS,
     KEEPALIVE_INTERVAL_SECS,
+    NATIVE_SECTION_KEYS,
     CerboOverlayMixin,
     number,
 )
 from .config import DASHBOARD_SECRET, WEB_PORT
+from .push_api import install_push_api
+from .push_observer import PushObserver
+from .push_service import PushService
+from .server_tls import server_context
+from .tls_policy import enforce_peer_key_policy
 from .version import VERSION, SelfUpdateDisabled, check_latest_version, download_and_update
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
+
+_SPA_INDEX_FILE = "index.html"
 
 
 def _capitalize(s: str) -> str:
@@ -97,6 +117,15 @@ class MqttState(CerboOverlayMixin):
         self._vebus: dict[str, dict[str, Any]] = {}
         self._portal_id: str = config.CERBO_PORTAL_ID or ""
         self._init_cerbo()
+        self.gateway_capabilities: dict[str, Any] = {}
+        self._daemon_keys: set[str] = set()
+        self._daemon_received_at: float | None = None
+        self._controller_command_received_at: float | None = None
+        self._controller_ess_mode: dict[str, Any] | None = None
+        self._ess_mode_observed_at: float | None = None
+        self._setpoint_override_observed_at: float | None = None
+        self._override_observation_sequence = 0
+        self._electricity_tariff_observed_at: float | None = None
         self._alarm_values: dict[str, int] = {}
         # Venus-platform GUIv2 notification slots (desktop parity)
         self._platform_slots: dict[tuple[str, int], dict[str, Any]] = {}
@@ -120,31 +149,84 @@ class MqttState(CerboOverlayMixin):
         if self._on_state_update:
             await self._on_state_update()
 
-    def _merge_daemon_state(self, incoming: dict[str, Any]) -> None:
+    def _merge_daemon_state(self, incoming: dict[str, Any], *, retained: bool = False) -> None:
         """Non-destructive merge of slim inverter/state into current_state.
 
+        EV, water, Active Loads and bank SoC always belong to native Cerbo. Other
         Cerbo-owned live tiles are never taken from the daemon once we have
         Cerbo overlays (or when the slim payload simply omits them). Missing
         keys must not clear previously known values — that caused Active Loads
         to flash then disappear.
         """
+        self._daemon_received_at = time.monotonic()
+        self._controller_command_received_at = None if retained else time.monotonic()
+        self._daemon_keys.update(
+            incoming.keys()
+            - NATIVE_SECTION_KEYS
+            - ess_mode.SERVER_FIELDS
+            - controller_commands.SERVER_FIELDS
+        )
+        if "ess_mode" in incoming:
+            mode = incoming["ess_mode"]
+            self._controller_ess_mode = dict(mode) if isinstance(mode, dict) else None
+            self._ess_mode_observed_at = (
+                time.time() if isinstance(mode, dict) and not retained else None
+            )
         for key, value in incoming.items():
-            if key in CERBO_OWNED_KEYS and self._cerbo_has_overlay(key):
-                continue
-            if key == "booleans" and isinstance(value, dict):
-                coerced: dict[str, bool] = {}
-                for bk, bv in value.items():
-                    if isinstance(bv, str):
-                        coerced[bk] = bv.lower() in ("true", "1", "on")
-                    elif isinstance(bv, (int, float)):
-                        coerced[bk] = bv != 0
-                    else:
-                        coerced[bk] = bool(bv)
-                self.current_state[key] = coerced
-                continue
-            self.current_state[key] = value
+            self._merge_daemon_field(key, value)
+        controller_commands.observe(self, incoming, retained=retained)
         # Re-apply durable Cerbo maps so slim ticks cannot blank live tiles.
         self._apply_cerbo_overlays()
+
+    def _merge_daemon_field(self, key: str, value: Any) -> None:
+        if (
+            key in NATIVE_SECTION_KEYS
+            or key in ess_mode.SERVER_FIELDS
+            or key in controller_commands.SERVER_FIELDS
+        ):
+            return
+        if key in CERBO_OWNED_KEYS and self._cerbo_has_overlay(key):
+            return
+        self.current_state[key] = self._coerced_booleans(value) if key == "booleans" else value
+
+    def _coerced_booleans(self, value: Any) -> dict[str, Any] | None:
+        if not isinstance(value, dict):
+            return None
+        result = dict(self.current_state.get("booleans") or {})
+        result.update({key: websocket_handler.control_boolean(v) for key, v in value.items()})
+        return result
+
+    def clear_daemon_state(self) -> None:
+        """Invalidate controller observations without inventing disabled flags."""
+        for key in self._daemon_keys:
+            self.current_state[key] = None
+        self._daemon_received_at = None
+        self._controller_command_received_at = None
+        self._controller_ess_mode = None
+        self._ess_mode_observed_at = None
+        self._setpoint_override_observed_at = None
+        self._electricity_tariff_observed_at = None
+        if self.current_state:
+            self.current_state["setpoint_override"] = None
+            self.current_state["grid_backup_observed_at"] = None
+        self._apply_cerbo_overlays()
+
+    def controller_available(self) -> bool:
+        if self._daemon_received_at is None:
+            return False
+        if time.monotonic() - self._daemon_received_at > 120:
+            self.clear_daemon_state()
+            return False
+        return True
+
+    def controller_commands_available(self) -> bool:
+        """Retained or expired state may display, but cannot authorize commands."""
+        observed = self._controller_command_received_at
+        return (
+            self.controller_available()
+            and observed is not None
+            and 0 <= time.monotonic() - observed <= 30
+        )
 
     def _cerbo_has_overlay(self, key: str) -> bool:
         return key in self._cerbo_claimed_keys
@@ -162,70 +244,76 @@ class MqttState(CerboOverlayMixin):
         self._portal_id = portal
         logger.info("Discovered Cerbo portal ID: %s", portal)
 
-    async def on_message(self, topic: str, payload: bytes) -> None:
+    async def on_message(self, topic: str, payload: bytes, *, retained: bool = False) -> None:
         """Process incoming MQTT message"""
         try:
-            if topic.startswith("N/"):
-                parts = topic.split("/")
-                if len(parts) < 3:
-                    return
-                # Discovery can come from system Serial, heartbeat, or an
-                # already streaming native leaf. Selection then stays fixed.
-                if (
-                    not self._portal_id
-                    and payload
-                    and (len(parts) >= 5 or parts[2] in ("heartbeat", "keepalive"))
-                ):
-                    try:
-                        discovery = json.loads(payload)
-                    except (ValueError, UnicodeDecodeError):
-                        return
-                    value = discovery.get("value") if isinstance(discovery, dict) else None
-                    if (isinstance(value, str) and value.strip()) or number(value) is not None:
-                        await self._discover_portal(parts[1])
-                if parts[1] != self._portal_id:
-                    return
-            if topic == "inverter/state":
-                data = json.loads(payload.decode())
-                if isinstance(data, dict):
-                    self._merge_daemon_state(data)
-                    await self._emit()
-
-            elif topic == "inverter/portal":
-                await self._discover_portal(payload.decode().strip().strip('"'))
-
-            elif topic == "inverter/notifications":
-                self.push_notification(json.loads(payload.decode()))
-                if self._on_state_update:
-                    await self._on_state_update()
-
-            elif "/platform/" in topic and "/Notifications/" in topic:
-                changed = self.handle_platform_notification(topic, payload)
-                if changed and self._on_state_update:
-                    await self._on_state_update()
-
-            elif "/Alarms/" in topic:
-                # Desktop suppresses raw Alarms once platform Notifications arrive.
-                if self._platform_seen:
-                    return
-                changed = self.handle_alarm(topic, payload)
-                if changed and self._on_state_update:
-                    await self._on_state_update()
-
-            elif config.CAMERA_TOPIC and fnmatch.fnmatch(
-                topic, config.CAMERA_TOPIC.replace("+", "*")
-            ):
-                self.handle_camera_event(payload)
-                if self.camera_event and self._on_state_update:
-                    await self._on_state_update()
-
-            elif topic.startswith("N/"):
-                if self._handle_cerbo_device(topic, payload):
-                    await self._emit()
+            if await self._native_topic_selected(topic, payload):
+                await self._dispatch_mqtt_message(topic, payload, retained=retained)
         except (json.JSONDecodeError, UnicodeDecodeError):
             logger.exception("MQTT message parse error")
         except Exception:
             logger.exception("MQTT message error")
+
+    async def _native_topic_selected(self, topic: str, payload: bytes) -> bool:
+        if not topic.startswith("N/"):
+            return True
+        parts = topic.split("/")
+        if len(parts) < 3:
+            return False
+        # Discovery can come from system Serial, heartbeat, or a native leaf.
+        if (
+            not self._portal_id
+            and payload
+            and (len(parts) >= 5 or parts[2] in ("heartbeat", "keepalive"))
+        ):
+            try:
+                discovery = json.loads(payload)
+            except ValueError:
+                return False
+            value = discovery.get("value") if isinstance(discovery, dict) else None
+            if (isinstance(value, str) and value.strip()) or number(value) is not None:
+                await self._discover_portal(parts[1])
+        return parts[1] == self._portal_id
+
+    async def _dispatch_mqtt_message(self, topic: str, payload: bytes, *, retained: bool) -> None:
+        if topic == "inverter/state":
+            await self._handle_daemon_message(payload, retained=retained)
+        elif topic == "inverter/setpoint_override":
+            controller_commands.observe(
+                self,
+                {"setpoint_override": json.loads(payload) if payload else None},
+                retained=retained,
+            )
+            await self._emit()
+        elif topic == "inverter/portal":
+            await self._discover_portal(payload.decode().strip().strip('"'))
+        elif topic == "inverter/notifications":
+            self.push_notification(json.loads(payload.decode()))
+            await self._emit()
+        elif self._apply_native_message(topic, payload, retained=retained):
+            await self._emit()
+
+    async def _handle_daemon_message(self, payload: bytes, *, retained: bool) -> None:
+        data = json.loads(payload.decode()) if payload else None
+        if data is None:
+            self.clear_daemon_state()
+            await self._emit()
+        elif isinstance(data, dict):
+            self._merge_daemon_state(data, retained=retained)
+            await self._emit()
+
+    def _apply_native_message(self, topic: str, payload: bytes, *, retained: bool = False) -> bool:
+        if "/platform/" in topic and "/Notifications/" in topic:
+            return self.handle_platform_notification(topic, payload)
+        if "/Alarms/" in topic:
+            # Desktop suppresses raw Alarms once platform Notifications arrive.
+            return not self._platform_seen and self.handle_alarm(topic, payload)
+        if config.CAMERA_TOPIC and fnmatch.fnmatch(topic, config.CAMERA_TOPIC.replace("+", "*")):
+            self.handle_camera_event(payload)
+            return bool(self.camera_event)
+        if topic.startswith("N/"):
+            return self._handle_cerbo_device(topic, payload, retained=retained)
+        return False
 
     def push_notification(self, data: Any) -> None:
         """Upsert a notification (MqttNotification shape — desktop / alert-bridge)."""
@@ -255,19 +343,29 @@ class MqttState(CerboOverlayMixin):
         """LAN MQTT: N/<portal>/platform/<inst>/Notifications/<slot>/<Field>."""
         return notifications.mqtt_handle_platform_notification(self, topic, payload)
 
+    def clear_native_notifications(self) -> None:
+        """A new MQTT session must hydrate its own slot fields and raw alarms."""
+        notifications.mqtt_clear_native_state(self)
+
     def handle_alarm(self, topic: str, payload: bytes) -> bool:
         """Track a Victron alarm topic (value 0/1/2); emit/clear on transition.
 
         Returns True when the notification list changed.
         """
         try:
-            val = json.loads(payload.decode()).get("value")
-        except (ValueError, AttributeError):
+            raw = (
+                json.loads(payload.decode(), parse_float=notifications.exact_json_number)
+                if payload
+                else {"value": None}
+            )
+        except ValueError:
             return False
-        numeric = number(val)
-        if val is not None and numeric is None:
+        if not isinstance(raw, dict) or "value" not in raw:
             return False
-        value = int(numeric) if numeric is not None else 0
+        val = raw["value"]
+        value = notifications.alarm_value(val)
+        if value is None:
+            return False
         prev = self._alarm_values.get(topic, 0)
         if prev == value:
             return False
@@ -309,12 +407,25 @@ class MqttState(CerboOverlayMixin):
             self._handle_cerbo_device(topic, payload)
 
     def handle_ev(self, topic: str, payload: bytes) -> None:
-        if self._portal_id:
-            self._handle_cerbo_device(topic, payload)
+        # EV and water topics share the identical portal-gated Cerbo path.
+        self.handle_water(topic, payload)
 
     def get_state(self) -> dict[str, Any]:
         """Get current state"""
-        return self.current_state
+        self.controller_available()
+        result = dict(self.current_state)
+        if (
+            self._controller_ess_mode is not None
+            and self._controller_ess_mode.get("selection_supported") is True
+        ):
+            # Controller status carries the explicit selection and request ack;
+            # the simpler native Hub4 display must not discard these fields.
+            result["ess_mode"] = dict(self._controller_ess_mode)
+        if result:
+            result["ess_mode_observed_at"] = self._ess_mode_observed_at
+            result["setpoint_override_observed_at"] = self._setpoint_override_observed_at
+            result["electricity_tariff_observed_at"] = self._electricity_tariff_observed_at
+        return result
 
     def get_notifications(self) -> list[dict[str, Any]]:
         """Get notification list (inverter-control pushes + alarm transitions)."""
@@ -351,6 +462,8 @@ class AppState:
     gateway_polls: int = 0
     gateway_errors: int = 0
     data_source: str = "none"  # "mqtt" | "igw" | "none"
+    source_generation: int = 0
+    source_stopped: asyncio.Event | None = None
 
     def __post_init__(self):
         if self.mqtt_tasks is None:
@@ -360,6 +473,8 @@ class AppState:
 # Module-level app state
 _app_state = AppState()
 websocket_handler.set_app_state(_app_state)
+_push_service: PushService | None = None
+_push_observer: PushObserver | None = None
 
 
 def _verify_secret(request: Request, token: str | None = None) -> None:
@@ -383,6 +498,16 @@ def _verify_secret(request: Request, token: str | None = None) -> None:
     raise HTTPException(status_code=403, detail="invalid secret")
 
 
+def _secret_authorized(request: Request, token: str | None = None) -> bool:
+    """Return True when DASHBOARD_SECRET is unset or the request presents it."""
+    if not DASHBOARD_SECRET:
+        return True
+    if token and token == DASHBOARD_SECRET:
+        return True
+    auth = request.headers.get("authorization", "")
+    return bool(auth.startswith("Bearer ") and auth[7:] == DASHBOARD_SECRET)
+
+
 def _make_mqtt_client() -> Client:
     """Create a fresh MQTT client from config (a closed client cannot be reused)."""
     # NB: tls_insecure must not be passed without an SSL context - paho raises
@@ -397,13 +522,24 @@ def _make_mqtt_client() -> Client:
         "password": config.MQTT_PASSWORD,
     }
     if config.MQTT_TLS:
-        client_kwargs["tls_params"] = TLSParameters(ca_certs=config.MQTT_CA_CERT or None)
+        # Match Paho's CA selection without changing SSLContext verification flags.
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        if config.MQTT_CA_CERT:
+            context.load_verify_locations(cafile=config.MQTT_CA_CERT)
+        else:
+            context.load_default_certs()
+        client_kwargs["tls_context"] = enforce_peer_key_policy(context)
     return Client(**client_kwargs)
 
 
 async def _subscribe_topics(client: Client, portal_id: str | None = None) -> None:
     """Subscribe first, then request a complete Venus publish for this session."""
-    for topic in ("inverter/state", "inverter/portal", "inverter/notifications"):
+    for topic in (
+        "inverter/state",
+        "inverter/portal",
+        "inverter/notifications",
+        "inverter/setpoint_override",
+    ):
         await client.subscribe(topic)
     if config.CAMERA_TOPIC:
         await client.subscribe(config.CAMERA_TOPIC)
@@ -431,8 +567,26 @@ async def _subscribe_portal_topics(client: Client, portal: str) -> None:
     await client.publish(f"R/{portal}/keepalive", "", qos=0)
 
 
+def _water_read_topics(portal: str) -> list[str]:
+    """Refresh only configured command authority, never write or full-republish."""
+    if (
+        not isinstance(portal, str)
+        or not portal
+        or any(c in "/+#" or c.isspace() or ord(c) < 32 for c in portal)
+    ):
+        return []
+    instances = {
+        instance
+        for instance in (config.WATER_PUMP_INSTANCE, config.WATER_VALVE_INSTANCE)
+        if isinstance(instance, int)
+        and not isinstance(instance, bool)
+        and 0 <= instance <= 2**31 - 1
+    }
+    return [f"R/{portal}/pump/{instance}/Mode" for instance in sorted(instances)]
+
+
 async def _keepalive_loop(client: Client, portal_getter) -> None:
-    """Maintain streaming without triggering full republishes every 45 seconds."""
+    """Maintain streaming and fresh water modes without full tree republishes."""
     while True:
         await asyncio.sleep(KEEPALIVE_INTERVAL_SECS)
         portal = portal_getter()
@@ -441,6 +595,10 @@ async def _keepalive_loop(client: Client, portal_getter) -> None:
                 await client.publish(
                     f"R/{portal}/keepalive", '{"keepalive-options":["suppress-republish"]}', qos=0
                 )
+                for topic in _water_read_topics(portal):
+                    if portal_getter() != portal:
+                        break
+                    await client.publish(topic, "", qos=0)
             except MqttError as exc:
                 logger.warning("Cerbo keepalive failed; retrying on next interval: %s", exc)
 
@@ -450,101 +608,204 @@ def _next_backoff(delay: float) -> float:
     return min(delay * 2, config.MQTT_RECONNECT_MAX)
 
 
+def _retire_source(owner) -> None:
+    owner.source_generation = getattr(owner, "source_generation", 0) + 1
+    stopped = getattr(owner, "source_stopped", None)
+    if stopped is not None:
+        stopped.set()
+
+
+async def _wait_for_source_retry(stopped: asyncio.Event, delay: float) -> None:
+    """Wake immediately on retirement, otherwise apply the reconnect backoff."""
+    try:
+        await asyncio.wait_for(stopped.wait(), delay)
+    except TimeoutError:
+        # Reaching the backoff deadline is the normal signal to reconnect.
+        pass
+
+
+def _new_source_state(source: str):
+    """Capture a source owner; late work can never target a replacement state."""
+    owner = _app_state
+    _retire_source(owner)
+    owner.source_stopped = asyncio.Event()
+    generation = owner.source_generation
+    ms = MqttState()
+    owner.mqtt_state = ms
+    owner.data_source = source
+
+    def current() -> bool:
+        return (
+            _app_state is owner
+            and owner.source_generation == generation
+            and owner.mqtt_state is ms
+            and owner.data_source == source
+        )
+
+    async def emit() -> None:
+        if current():
+            await websocket_handler.broadcast_state()
+
+    ms.set_state_callback(emit)
+    websocket_handler.set_mqtt_state(ms)
+    return owner, ms, current, owner.source_stopped
+
+
 def _start_gateway_client():
     """Poll inverter-gateway /v1/snapshot (no Cerbo MQTT client)."""
-
-    _app_state.mqtt_state = MqttState()
-    _app_state.mqtt_client = None
-    _app_state.data_source = "igw"
-    _app_state.mqtt_state.set_state_callback(websocket_handler.broadcast_state)
-    websocket_handler.set_mqtt_state(_app_state.mqtt_state)
+    owner, ms, current, _stopped = _new_source_state("igw")
+    owner.mqtt_client = None
     if config.CERBO_PORTAL_ID:
-        _app_state.mqtt_state._portal_id = config.CERBO_PORTAL_ID
+        ms._portal_id = config.CERBO_PORTAL_ID
 
     async def _apply_and_emit(snap: dict[str, Any]) -> None:
-        ms = _app_state.mqtt_state
-        if ms is not None:
-            gateway.apply_snapshot(ms, snap)
-            await ms._emit()
+        if not current():
+            return
+        gateway.apply_snapshot(ms, snap)
+        if _push_observer is not None and current():
+            _push_observer.snapshot(ms)
+        await ms._emit()
+
+    async def _status_and_emit() -> None:
+        if not current():
+            return
+        if not owner.gateway_connected:
+            ms.clear_daemon_state()
+            if _push_service is not None:
+                _push_service.disconnect("igw", ms)
+        await ms._emit()
 
     task = asyncio.create_task(
-        gateway.gateway_poll_loop(_app_state, _apply_and_emit, websocket_handler.broadcast_state)
+        gateway.gateway_poll_loop(owner, _apply_and_emit, _status_and_emit, is_current=current)
     )
-    _app_state.mqtt_tasks.append(task)
+    owner.mqtt_tasks.append(task)
+
+
+async def _prepare_mqtt_session(owner, ms: MqttState, current, client: Client) -> None:
+    """Initialize the current session before subscribing to its source topics."""
+    owner.mqtt_connected = True
+    logger.info("Connected to MQTT broker")
+
+    async def _on_portal(portal: str, session_client=client) -> None:
+        if current() and owner.mqtt_client is session_client:
+            await _subscribe_portal_topics(session_client, portal)
+
+    ms.set_portal_callback(_on_portal)
+    ms.clear_daemon_state()
+    ms.clear_cerbo_state()
+    ms.clear_native_notifications()
+    if _push_service is not None:
+        _push_service.connect("mqtt", ms, force=True)
+    await _subscribe_topics(client, ms._portal_id or None)
+
+
+async def _consume_mqtt_messages(owner, ms: MqttState, current, client: Client) -> None:
+    """Apply current-session messages before notifying the push observer."""
+    async for message in client.messages:
+        if not current() or owner.mqtt_client is not client:
+            break
+        await ms.on_message(message.topic.value, message.payload, retained=bool(message.retain))
+        if (
+            _push_observer is not None
+            and current()
+            and owner.mqtt_client is client
+            and owner.mqtt_connected
+        ):
+            _push_observer.mqtt(
+                ms,
+                message.topic.value,
+                retained=bool(message.retain),
+                payload=message.payload,
+            )
+
+
+async def _finish_mqtt_session(
+    owner, ms: MqttState, current, client: Client, keepalive_task
+) -> None:
+    """Clear current-session state and always join its owned keepalive task."""
+    try:
+        if current() and owner.mqtt_client is client:
+            owner.mqtt_connected = False
+            if _push_service is not None:
+                _push_service.disconnect("mqtt", ms)
+            ms.clear_daemon_state()
+            ms.clear_cerbo_state()
+            ms.clear_native_notifications()
+            await ms._emit()
+    finally:
+        # State notifications may fail or be cancelled; the owned
+        # keepalive still has to stop before this session exits.
+        if keepalive_task is not None:
+            keepalive_task.cancel()
+            await asyncio.gather(keepalive_task, return_exceptions=True)
+
+
+def _current_mqtt_portal(ms: MqttState, current) -> str:
+    """Read the portal lazily only while this source generation is current."""
+    return ms._portal_id if current() else ""
+
+
+async def _handle_mqtt_failure(owner, current, delay: float, error: Exception) -> bool:
+    """Keep the active exception context while logging and deciding retry/failover."""
+    if not current():
+        return False
+    owner.mqtt_reconnects += 1
+    if isinstance(error, MqttError):
+        logger.warning(
+            "MQTT connection lost — reconnecting in %.1fs (reconnect #%d)",
+            delay,
+            owner.mqtt_reconnects,
+        )
+        reason = "MQTT connection lost"
+    else:
+        logger.exception("Unexpected error in MQTT loop — retrying in %.1fs", delay)
+        reason = "MQTT loop error"
+    if gateway.dual_path_enabled() and gateway.gateway_configured():
+        await _failover_to_igw(reason)
+        return False
+    return True
+
+
+async def _mqtt_connect_and_loop(owner, ms: MqttState, current, stopped) -> None:
+    """Reconnect one captured source without reviving a retired generation."""
+    delay = max(config.MQTT_RECONNECT_MIN, 0.1)
+    while current():
+        keepalive_task: asyncio.Task | None = None
+        client = owner.mqtt_client
+        try:
+            async with client:
+                if not current() or owner.mqtt_client is not client:
+                    break
+                await _prepare_mqtt_session(owner, ms, current, client)
+                if not current():
+                    break
+                logger.info("Subscribed to MQTT topics")
+                keepalive_task = asyncio.create_task(
+                    _keepalive_loop(client, lambda: _current_mqtt_portal(ms, current))
+                )
+                delay = max(config.MQTT_RECONNECT_MIN, 0.1)
+                await _consume_mqtt_messages(owner, ms, current, client)
+        except Exception as error:  # pylint: disable=broad-except
+            if not await _handle_mqtt_failure(owner, current, delay, error):
+                break
+        finally:
+            await _finish_mqtt_session(owner, ms, current, client, keepalive_task)
+        if not current():
+            break
+        await _wait_for_source_retry(stopped, delay)
+        if not current():
+            break
+        delay = _next_backoff(delay)
+        owner.mqtt_client = _make_mqtt_client()
 
 
 def _start_mqtt_client():
-    """Start MQTT client connection and message loop with auto-reconnect."""
-    _app_state.mqtt_state = MqttState()
-    _app_state.mqtt_client = _make_mqtt_client()
-    _app_state.data_source = "mqtt"
-    _app_state.mqtt_state.set_state_callback(websocket_handler.broadcast_state)
-    websocket_handler.set_mqtt_state(_app_state.mqtt_state)
+    """Start an owner-bound MQTT client loop with auto-reconnect."""
+    owner, ms, current, stopped = _new_source_state("mqtt")
+    owner.mqtt_client = _make_mqtt_client()
 
-    async def mqtt_connect_and_loop():
-        delay = max(config.MQTT_RECONNECT_MIN, 0.1)
-        while True:
-            keepalive_task: asyncio.Task | None = None
-            try:
-                async with _app_state.mqtt_client:
-                    _app_state.mqtt_connected = True
-                    logger.info("Connected to MQTT broker")
-                    ms = _app_state.mqtt_state
-                    if ms is None:
-                        raise RuntimeError("MQTT state not initialized")
-
-                    async def _on_portal(portal: str) -> None:
-                        client = _app_state.mqtt_client
-                        if client is not None:
-                            await _subscribe_portal_topics(client, portal)
-
-                    ms.set_portal_callback(_on_portal)
-                    ms.clear_cerbo_state()
-                    await _subscribe_topics(_app_state.mqtt_client, ms._portal_id or None)
-                    logger.info("Subscribed to MQTT topics")
-                    keepalive_task = asyncio.create_task(
-                        _keepalive_loop(
-                            _app_state.mqtt_client,
-                            lambda: (
-                                _app_state.mqtt_state._portal_id if _app_state.mqtt_state else ""
-                            ),
-                        )
-                    )
-                    delay = max(config.MQTT_RECONNECT_MIN, 0.1)
-                    async for message in _app_state.mqtt_client.messages:
-                        await ms.on_message(message.topic.value, message.payload)
-            except asyncio.CancelledError:
-                raise
-            except MqttError:
-                _app_state.mqtt_reconnects += 1
-                logger.warning(
-                    "MQTT connection lost — reconnecting in %.1fs (reconnect #%d)",
-                    delay,
-                    _app_state.mqtt_reconnects,
-                )
-                if gateway.dual_path_enabled() and gateway.gateway_configured():
-                    await _failover_to_igw("MQTT connection lost")
-                    return
-            except Exception:  # pylint: disable=broad-except
-                _app_state.mqtt_reconnects += 1
-                logger.exception("Unexpected error in MQTT loop — retrying in %.1fs", delay)
-                if gateway.dual_path_enabled() and gateway.gateway_configured():
-                    await _failover_to_igw("MQTT loop error")
-                    return
-            finally:
-                _app_state.mqtt_connected = False
-                if _app_state.mqtt_state is not None:
-                    _app_state.mqtt_state.clear_cerbo_state()
-                    await _app_state.mqtt_state._emit()
-                if keepalive_task is not None:
-                    keepalive_task.cancel()
-                    await asyncio.gather(keepalive_task, return_exceptions=True)
-            await asyncio.sleep(delay)
-            delay = _next_backoff(delay)
-            _app_state.mqtt_client = _make_mqtt_client()
-
-    mqtt_task = asyncio.create_task(mqtt_connect_and_loop())
-    _app_state.mqtt_tasks.append(mqtt_task)
+    mqtt_task = asyncio.create_task(_mqtt_connect_and_loop(owner, ms, current, stopped))
+    owner.mqtt_tasks.append(mqtt_task)
 
 
 def _start_ha_polling():
@@ -565,26 +826,24 @@ def _start_version_check():
     return asyncio.create_task(_bg_version_check())
 
 
-async def _shutdown_tasks(ha_task):
+async def _shutdown_tasks(ha_task, version_task=None):
     """Cancel and await all background tasks."""
-    cancelled = False
-    if ha_task:
-        ha_task.cancel()
-        try:
-            await ha_task
-        except asyncio.CancelledError:
-            cancelled = True
-
-    for task in _app_state.mqtt_tasks:
+    gateway.invalidate_ess_commands()
+    _retire_source(_app_state)
+    if _push_service is not None:
+        _push_service.disconnect()
+    tasks = [task for task in (ha_task, version_task) if task is not None]
+    tasks.extend(_app_state.mqtt_tasks)
+    _app_state.mqtt_tasks.clear()
+    for task in tasks:
         task.cancel()
-    if _app_state.mqtt_tasks:
-        await asyncio.gather(*_app_state.mqtt_tasks, return_exceptions=True)
+    if tasks:
+        # Cancellation of our children is expected during a normal shutdown.
+        # Cancellation of this coroutine itself still propagates from gather.
+        await asyncio.gather(*tasks, return_exceptions=True)
 
-    if cancelled:
-        raise asyncio.CancelledError
 
-
-async def _shutdown_mqtt_client():
+def _clear_mqtt_client() -> None:
     """Clear MQTT client reference.
 
     The connection itself is closed by the message-loop task's ``async with``
@@ -600,6 +859,10 @@ async def _cancel_data_source_tasks() -> None:
     Skips ``asyncio.current_task()`` so a dual-path failover/recovery coroutine
     can replace sibling transports without cancelling itself.
     """
+    gateway.invalidate_ess_commands()
+    _retire_source(_app_state)
+    if _push_service is not None:
+        _push_service.disconnect()
     current = asyncio.current_task()
     tasks = [t for t in _app_state.mqtt_tasks if t is not current]
     _app_state.mqtt_tasks.clear()
@@ -709,22 +972,39 @@ async def _select_and_start_data_source() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     """Application lifespan handler"""
+    global _push_service, _push_observer
     # Startup
     ha_client.load_config()
-    settings_store.apply_connection_overrides()  # file wins over env; CLI applied later wins over file
+    settings_store.apply_connection_overrides()
+    # Uvicorn enters lifespan after main has parsed CLI flags. Apply those
+    # explicit choices last, including an empty host that selects IGW-only.
+    for name, value in getattr(_app.state, "mqtt_cli_overrides", {}).items():
+        setattr(config, name, value)
     websocket_handler.set_ui_settings(settings_store.load_settings())
-    await _select_and_start_data_source()
-    ha_task = _start_ha_polling()
-    _start_version_check()
-
-    yield
-
-    # Shutdown
-    await _shutdown_tasks(ha_task)
-    await _shutdown_mqtt_client()
+    ha_task = version_task = None
+    try:
+        if config.WEB_PUSH_ENABLED:
+            _push_service = PushService(Path(config.WEB_PUSH_DATA_DIR), config.WEB_PUSH_SUBJECT)
+            _push_observer = PushObserver(_push_service)
+            _push_service.start()
+        await _select_and_start_data_source()
+        ha_task = _start_ha_polling()
+        version_task = _start_version_check()
+        yield
+    finally:
+        try:
+            await _shutdown_tasks(ha_task, version_task)
+        finally:
+            try:
+                _clear_mqtt_client()
+            finally:
+                if _push_service is not None:
+                    await _push_service.close()
+                _push_service = _push_observer = None
 
 
 app = FastAPI(title="Inverter Dashboard", lifespan=lifespan)
+install_push_api(app, lambda: _push_service, _verify_secret)
 
 
 def _spa_static_candidates() -> list[Path]:
@@ -740,9 +1020,9 @@ def _resolve_spa_root() -> Path | None:
     """Prefer static/dist (export_dist.sh), else static/ (docker-publish image layout)."""
     for static_dir in _spa_static_candidates():
         dist_dir = static_dir / "dist"
-        if (dist_dir / "index.html").is_file():
+        if (dist_dir / _SPA_INDEX_FILE).is_file():
             return dist_dir
-        if (static_dir / "index.html").is_file():
+        if (static_dir / _SPA_INDEX_FILE).is_file():
             return static_dir
     return None
 
@@ -765,8 +1045,50 @@ def _mount_vue_dist():
 _mount_vue_dist()
 
 
+@app.get(
+    "/notifications-sw.js", responses={404: {"description": "Notification resource not built"}}
+)
+@app.get(
+    "/manifest.webmanifest", responses={404: {"description": "Notification resource not built"}}
+)
+@app.get(
+    "/notification-icon.svg", responses={404: {"description": "Notification resource not built"}}
+)
+async def notification_static(request: Request):
+    """Only these inert root-scoped resources are exempt from dashboard auth."""
+    names = {
+        "/notifications-sw.js": "application/javascript",
+        "/manifest.webmanifest": "application/manifest+json",
+        "/notification-icon.svg": "image/svg+xml",
+    }
+    root = _resolve_spa_root()
+    target = root / request.url.path[1:] if root is not None else None
+    if target is None or not target.is_file():
+        raise HTTPException(status_code=404, detail="Notification resource not built")
+    return Response(
+        target.read_bytes(),
+        media_type=names[request.url.path],
+        headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"},
+    )
+
+
 # Routes
-@app.get("/", response_class=HTMLResponse)
+@app.get("/health/live")
+async def health_live(response: Response):
+    """Check the HTTP event loop without reading assets, credentials, or telemetry."""
+    response.headers["Cache-Control"] = "no-store"
+    return {"ok": True}
+
+
+@app.get(
+    "/",
+    response_class=HTMLResponse,
+    responses={
+        401: {"description": "Missing secret", "model": str},
+        403: {"description": "Invalid secret", "model": str},
+        404: {"description": "Dashboard assets are unavailable", "model": str},
+    },
+)
 async def index(request: Request, token: str | None = None):
     """Serve Vue SPA from static/dist or static/, or 404 if not built"""
     try:
@@ -780,16 +1102,64 @@ async def index(request: Request, token: str | None = None):
         )
     spa_root = _resolve_spa_root()
     if spa_root is not None:
-        return (spa_root / "index.html").read_text()
+        return (spa_root / _SPA_INDEX_FILE).read_text()
     return HTMLResponse(
         "<h1>Inverter Dashboard</h1><p>Vue SPA not built. Run <code>npm run build</code> in inverter-dashboard-vue and copy dist/ to static/.</p>",
         status_code=404,
     )
 
 
+def _websocket_origin_allowed(websocket: WebSocket | Request) -> bool:
+    """Refuse browser cross-site control even when the local dashboard is open."""
+    if websocket.headers.get("sec-fetch-site") not in (None, "same-origin", "none"):
+        return False
+    origins = websocket.headers.getlist("origin")
+    if not origins:
+        return True  # Native clients retain the existing token authentication.
+    if len(origins) != 1:
+        return False
+    origin = origins[0]
+    host = websocket.headers.get("host", "")
+    if (
+        not host
+        or len(origin) > 2048
+        or any(ord(c) <= 32 or ord(c) >= 127 or c == "\\" for c in origin + host)
+    ):
+        return False
+    return _same_origin_host(origin, host)
+
+
+def _same_origin_host(origin: str, host: str) -> bool:
+    try:
+        parsed = urlsplit(origin)
+        target = urlsplit(f"{parsed.scheme}://{host}")
+        if parsed.scheme not in ("http", "https"):
+            return False
+        if any(
+            part.username is not None
+            or part.password is not None
+            or not part.hostname
+            or part.path
+            or part.query
+            or part.fragment
+            for part in (parsed, target)
+        ):
+            return False
+        default_port = 443 if parsed.scheme == "https" else 80
+        return (parsed.hostname, parsed.port or default_port) == (
+            target.hostname,
+            target.port or default_port,
+        )
+    except ValueError:
+        return False
+
+
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
     """WebSocket endpoint for real-time updates"""
+    if not _websocket_origin_allowed(websocket):
+        await websocket.close(code=4403, reason="cross-origin WebSocket denied")
+        return
     token = websocket.query_params.get("token")
     if DASHBOARD_SECRET and token != DASHBOARD_SECRET:
         await websocket.close(code=4401, reason="unauthorized")
@@ -812,12 +1182,20 @@ async def api_settings_get(request: Request):
     responses={
         400: {"description": "Invalid settings"},
         401: {"description": "Missing secret"},
-        403: {"description": "Invalid secret"},
+        403: {"description": "Invalid secret or cross-origin settings write"},
+        415: {"description": "Content-Type must be application/json"},
     },
 )
 async def api_settings_post(request: Request):
     """Persist settings; section-visibility keys apply on next broadcast."""
     _verify_secret(request)
+    if not _websocket_origin_allowed(request):
+        raise HTTPException(status_code=403, detail="Cross-origin settings write denied")
+    if (
+        request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        != "application/json"
+    ):
+        raise HTTPException(status_code=415, detail="Content-Type must be application/json")
     try:
         patch = await request.json()
     except Exception:
@@ -829,25 +1207,23 @@ async def api_settings_post(request: Request):
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from None
     websocket_handler.set_ui_settings(saved)
-    return {"ok": True, "settings": saved}
+    return {"ok": True, "settings": settings_store.load_settings(mask_secrets=True)}
 
 
 @app.get("/api/state")
-async def api_state():
-    """Health + live Cerbo/IGW tiles for monitoring and SPA HTTP fallback."""
+async def api_state(request: Request, response: Response, token: str | None = None):
+    """Health always; live Cerbo/IGW tiles only when authorized (or secret unset).
+
+    Unauthenticated probes (Docker HEALTHCHECK) get connectivity fields only.
+    SPA HTTP fallback must pass ?token= or Authorization when DASHBOARD_SECRET is set.
+    """
+    # The same URL can return health-only or authenticated live state.
+    response.headers["Cache-Control"] = "no-store"
     raw = _app_state.mqtt_state.get_state() if _app_state.mqtt_state else {}
-    # Prefer the same filtered payload WS clients get (HA overlay + allowlist).
-    live: dict[str, Any] = {}
-    if _app_state.mqtt_state is not None:
-        try:
-            live = websocket_handler.build_payload()
-        except Exception:  # pylint: disable=broad-except
-            live = {}
-    out: dict[str, Any] = {
-        **live,
+    health: dict[str, Any] = {
         "ok": True,
         "dashboard_version": VERSION,
-        "control_version": raw.get("version") or live.get("version"),
+        "control_version": raw.get("version"),
         "has_mqtt_state": bool(raw),
         "data_source": _app_state.data_source,
         "mqtt_connected": _app_state.mqtt_connected,
@@ -857,7 +1233,18 @@ async def api_state():
         "gateway_errors": _app_state.gateway_errors,
         "gateway_url": (config.GATEWAY_URL or "").rstrip("/") or None,
     }
-    return out
+    if not _secret_authorized(request, token):
+        return health
+
+    # Prefer the same filtered payload WS clients get (HA overlay + allowlist).
+    live: dict[str, Any] = {}
+    if _app_state.mqtt_state is not None:
+        try:
+            live = websocket_handler.build_payload()
+        except Exception:  # pylint: disable=broad-except
+            live = {}
+    health["control_version"] = raw.get("version") or live.get("version")
+    return {**live, **health}
 
 
 @app.post(
@@ -875,7 +1262,10 @@ async def api_check_update(request: Request):
 
 @app.post(
     "/api/update",
-    responses={401: {"description": "Missing secret"}, 403: {"description": "Invalid secret"}},
+    responses={
+        401: {"description": "Missing secret"},
+        403: {"description": "Invalid secret or self-update disabled"},
+    },
 )
 async def api_update(request: Request):
     """Self-update: download latest from GitHub and restart"""
@@ -910,12 +1300,14 @@ def main():
     parser.add_argument("--ssl-key", help="SSL key file")
     args = parser.parse_args()
 
-    # Update config: settings-file overrides already applied via lifespan;
-    # explicit CLI flags win over both.
+    # Preserve explicit choices until lifespan has loaded persisted settings.
+    app.state.mqtt_cli_overrides = {}
     if args.mqtt_host is not None:
         config.MQTT_HOST = args.mqtt_host
+        app.state.mqtt_cli_overrides["MQTT_HOST"] = args.mqtt_host
     if args.mqtt_port is not None:
         config.MQTT_PORT = args.mqtt_port
+        app.state.mqtt_cli_overrides["MQTT_PORT"] = args.mqtt_port
 
     proto = "https" if args.ssl_cert else "http"
     if not DASHBOARD_SECRET:
@@ -933,6 +1325,9 @@ def main():
         port=args.port,
         ssl_certfile=args.ssl_cert,
         ssl_keyfile=args.ssl_key,
+        # Public since Uvicorn 0.47; tested by test_main_installs_identity_factory.
+        # https://uvicorn.dev/release-notes/#0470-may-14-2026 (minimum here: 0.51).
+        ssl_context_factory=server_context if args.ssl_cert else None,  # NOSONAR python:S930
         log_level="info",
     )
 
