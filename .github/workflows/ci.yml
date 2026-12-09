@@ -2,52 +2,154 @@ name: CI
 
 on:
   workflow_call: {}
-  push:
-    branches: [main]
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-  pull_request:
-    branches: ['**']
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-
 permissions:
   contents: read
 
 jobs:
-  ci:
-    name: CI
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+  packaged-network-topology:
+    name: Internal Docker network topology
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a
+        with:
+          egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
-      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d
+      - name: Verify internal-only synthetic endpoints and owned host relays
+        env:
+          PACKAGED_TOPOLOGY_DOCKER: '1'
+        run: python3 scripts/test_packaged_browser_network_docker.py
+  qualification-contracts:
+    name: Browser qualification contracts
+    runs-on: ${{ fromJSON((vars.CI_RUNNER_MODE == 'self-hosted' || vars.CI_RUNNER_MODE == 'k3s') && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && (vars.CI_RUNNER_LABELS || '[]') || '["ubuntu-latest"]') }}
+    timeout-minutes: 10
+    steps:
+      - name: Harden the runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      - name: Check qualification helper security with the locked analyzer
+        run: |
+          python3 -m pip install --require-hashes --only-binary=:all: -r .github/requirements-bandit.txt
+          python3 -m bandit -q scripts/qualification_paths.py scripts/prepare_browser_candidate.py scripts/packaged_browser_acceptance.py scripts/packaged_browser_fixture.py scripts/packaged_browser_network.py scripts/native_acceptance.py scripts/native_acceptance_capture.py scripts/native_acceptance_webdriver.py scripts/verify_browser_release_evidence.py
+      - name: Verify candidate and native evidence boundaries
+        run: |
+          python3 scripts/test_qualification_paths.py
+          python3 scripts/test_prepare_browser_candidate.py
+          python3 scripts/test_packaged_browser_fixture.py
+          python3 scripts/test_packaged_browser_network.py
+          python3 scripts/test_verify_browser_release_evidence.py
+          python3 scripts/test_native_acceptance.py
+          python3 scripts/test_native_acceptance_webdriver.py
+      - name: Reject incomplete or duplicated scenario evidence
+        run: node --test scripts/browser-scenarios-contract.test.cjs scripts/pwa_acceptance.test.cjs scripts/packaged_browser_contract.test.cjs
+  browser-compatibility:
+    name: Embedded frontend browser acceptance
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/typescript-ci.yml@74bffa9272cdead992a32463b72c5befb412cd96 # main
+    permissions:
+      contents: read
+    with:
+      node-version: '22'
+      run-node-ci: false
+      browser-matrix-file: .github/browser-compatibility.json
+      browser-release-channel: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.channel || '' }}
+      browser-test-command: node scripts/browser-acceptance.cjs
+      browser-prepare-command: node --check scripts/browser-acceptance.cjs
+      browser-extended: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (github.event.inputs.channel == '' || github.event.inputs.channel == 'rc')) }}
+      browser-evidence-upload-retry: true
+  tls-macos-intel:
+    name: Native TLS (macOS Intel)
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - name: Harden the runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: 0.13.4
+      - name: Install the supported Intel dependency profile
+        run: uv sync --locked --group tls-native-test --no-dev --no-install-project --no-build
+      - name: Verify native certificate policy and real TLS connections
+        shell: bash
+        run: |
+          DARWIN_CERTIFICATE_OPENSSL="$(brew --prefix openssl@3)/bin/openssl"
+          export DARWIN_CERTIFICATE_OPENSSL
+          "$DARWIN_CERTIFICATE_OPENSSL" version
+          uv run --no-sync --no-build python -c 'import importlib.util, platform; assert platform.system() == "Darwin" and platform.machine() == "x86_64"; assert importlib.util.find_spec("cryptography") is None'
+          uv run --no-sync --no-build python -m pytest tests/test_darwin_certificate.py -v
+  ci:
+    name: CI
+    runs-on: ${{ fromJSON((vars.CI_RUNNER_MODE == 'self-hosted' || vars.CI_RUNNER_MODE == 'k3s') && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && (vars.CI_RUNNER_LABELS || '[]') || '["ubuntu-latest"]') }}
+    timeout-minutes: 20
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: 0.13.4
+      - name: Verify published frontend import contracts
+        run: python3 -m unittest discover -s scripts -p 'test_*vue*.py'
       - name: Run locked local validation
         run: bash scripts/ci.sh
       - name: Upload coverage
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dashboard-python-coverage
           path: coverage.xml
           if-no-files-found: ignore
 
+      - name: 'Export coverage: python'
+        id: export_coverage_python
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: coverage-python-${{ github.run_attempt }}
+          path: coverage.xml
+          if-no-files-found: error
+          retention-days: 7
   integration:
     name: Integration Tests
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((vars.CI_RUNNER_MODE == 'self-hosted' || vars.CI_RUNNER_MODE == 'k3s') && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && (vars.CI_RUNNER_LABELS || '[]') || '["ubuntu-latest"]') }}
     # NOTE: integration-tests/.github/workflows/integration.yml has workflow_call but
     # assumes sibling repo layout (../inverter-dashboard). We implement the pattern
     # locally instead of workflow_call.
     steps:
       - name: Harden the runner
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
 
@@ -64,7 +166,7 @@ jobs:
           path: integration-tests
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3.10.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Build test image
         run: |
@@ -114,7 +216,7 @@ jobs:
 
       - name: Upload test report
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: integration-test-report
           path: report.html
@@ -129,3 +231,4 @@ jobs:
             -f integration-tests/docker-compose.test.yml \
             -f "$GITHUB_WORKSPACE/.github/compose.integration.override.yml" \
             down -v
+    timeout-minutes: 30

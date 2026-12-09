@@ -1,196 +1,99 @@
-# Inverter Dashboard
+# Inverter Dashboard · Python
 
-[![Docker Hub](https://img.shields.io/docker/v/alvit/inverter-dashboard?label=Docker%20Hub&logo=docker)](https://hub.docker.com/r/alvit/inverter-dashboard)
-[![Docker Pulls](https://img.shields.io/docker/pulls/alvit/inverter-dashboard?label=Docker%20Pulls&logo=docker)](https://hub.docker.com/r/alvit/inverter-dashboard)
-[![CI](https://github.com/victron-venus/inverter-dashboard/actions/workflows/ci.yml/badge.svg)](https://github.com/victron-venus/inverter-dashboard/actions/workflows/ci.yml)
-[![CodeQL](https://github.com/victron-venus/inverter-dashboard/actions/workflows/codeql.yml/badge.svg)](https://github.com/victron-venus/inverter-dashboard/actions/workflows/codeql.yml)
-[![Trivy](https://github.com/victron-venus/inverter-dashboard/actions/workflows/trivy-fs.yml/badge.svg)](https://github.com/victron-venus/inverter-dashboard/actions/workflows/trivy-fs.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![GitHub last commit](https://img.shields.io/github/last-commit/victron-venus/inverter-dashboard)](https://github.com/victron-venus/inverter-dashboard/commits/main)
-[![Maintenance](https://img.shields.io/badge/Maintained%3F-yes-green.svg)](https://github.com/victron-venus/inverter-dashboard/graphs/commit-activity)
-[![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/downloads/)
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/15553/badge)](https://www.bestpractices.dev/en/projects/15553)
 
-Real-time web dashboard for monitoring Victron inverter systems directly through Cerbo GX MQTT or inverter-gateway. [inverter-control](https://github.com/victron-venus/inverter-control) supplies control policy, history and forecasts when available; it is not required to relay live telemetry.
+[![Fuzzing: RC only](https://img.shields.io/badge/Fuzzing-RC%20only-blue)](docs/fuzzing.md)
 
-> **Dashboard options:** For Cerbo GX deployments, [**inverter-dashboard-go**](https://github.com/victron-venus/inverter-dashboard-go) is the recommended primary (single binary, low footprint). **This repo** targets Docker/NAS installs (`alvit/inverter-dashboard`). For a native app, see [**inverter-desktop**](https://github.com/victron-venus/inverter-desktop).
+[English](README.md) · [Русский](README.ru.md) · [Українська](README.uk.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Nederlands](README.nl.md)
 
----
+A self-hosted web dashboard for Victron systems. Python/FastAPI connects directly to a Cerbo GX over MQTT or to [inverter-gateway](https://github.com/victron-venus/inverter-gateway) (IGW) over HTTPS and serves the shared Vue interface. [inverter-control](https://github.com/victron-venus/inverter-control) supplies optional policy controls, history, forecasts and tariff metadata; live native telemetry does not require it. Optional Home Assistant integration adds explicitly configured devices and appliances.
 
-## Project Role
+Use this repository for a Python service, container or NAS installation. [inverter-dashboard-go](https://github.com/victron-venus/inverter-dashboard-go) provides the Go implementation; [inverter-desktop](https://github.com/victron-venus/inverter-desktop) provides the native application. These are related applications, not interchangeable packages.
 
-**This dashboard targets Docker, NAS and general-purpose servers.** The projects share the Vue interface and direct Cerbo telemetry contract:
+[![Inverter Dashboard v1.5.0 showing power, battery, solar and home controls in perspective](images/dashboard-hero.png)](images/Screenshot.png)
 
-| Use Case | Recommended |
-|----------|-------------|
-| Cerbo GX / embedded | [inverter-dashboard-go](https://github.com/victron-venus/inverter-dashboard-go) — single binary, minimal footprint |
-| Docker / NAS | [inverter-dashboard](https://github.com/victron-venus/inverter-dashboard) — this repo (`alvit/inverter-dashboard` on Docker Hub) |
-| Native desktop/mobile | [inverter-desktop](https://github.com/victron-venus/inverter-desktop) — Rust/Tauri app with offline support |
-| Building custom dashboards | [inverter-dashboard-vue](https://github.com/victron-venus/inverter-dashboard-vue) — shared Vue 3 component library |
+*Historical interface illustration from v1.5.0; it does not show the current release. [View the original screenshot](images/Screenshot.png).*
 
-![Inverter Dashboard](images/Screenshot.png)
+![Architecture: browser connected to Python, with separate native telemetry, controller, Home Assistant and Web Push paths](docs/assets/architecture.svg)
 
-## Architecture
+[Process and results](docs/process-and-results.md): colorful workflow and event-time diagrams, concrete corrections, and the limits of validation.
 
-```mermaid
-flowchart TD
-    subgraph Venus["Venus OS (Cerbo GX)"]
-        INV["inverter-control"]
-        DP["dbus-pump (water)"]
-        MQTT["MQTT Broker"]
-    end
+## What it shows and controls
 
-    subgraph Dashboard["Web Dashboard"]
-        WS["WebSocket Server<br/>:8080"]
-        UI["Web UI<br/>HTML/CSS/JS"]
-    end
+- Grid/consumption phases, DC and AC solar, battery devices, EV charging, native AC loads, water level and pump/valve state. Unavailable readings remain distinct from measured zero.
+- Original Victron warning times, including inactive but unacknowledged warnings. Local banner dismissal and device acknowledgement have different effects.
+- A six-choice ESS menu: Off, On, Optimized with battery life, Optimized without battery life, Keep batteries charged and External control, when supported by the controller.
+- Freshness- and capability-checked controller flags, native Water Mode, controller-owned persistent Setpoint Override and revision-checked tariff editing. A transport acceptance is not proof that a physical device changed.
+- Configured Home buttons, covers, media, scenes, sensors and numbers; no built-in list of personal Home entities. Appliance cards depend on visibility settings and available/active appliance data.
+- Controller history, forecasts and daily grid-energy provenance when supplied. A partial day is not represented as a complete day; tariff and cost controls live in their dedicated UI rather than inflating the summary row.
+- Optional encrypted Web Push with persistent subscriptions, deduplication and silent reconnect priming. Browser/OS permission is separate from in-app banners.
 
-    subgraph Clients["Clients"]
-        BROWSER["Browser"]
-        MOBILE["Mobile"]
-    end
+The embedded UI is the official **Vue v2.2.11-beta.1** artifact (package `2.2.11-beta.1`, source `01eae482124cd958dd110e362769ba5817d44b6e`). [Its receipt](src/inverter_dashboard/static/source-info.json) records the exact artifact provenance and file hashes. This is a beta preview, published by build run `39405183480`; it is not an accepted RC or stable release. Interface text, dates, times, retained application errors and theme labels support English, Russian, Ukrainian, German, French and Dutch; provider-supplied messages retain their original text. See [language support](docs/i18n.md).
 
-    INV -->|"inverter/state (slim: daily_stats, booleans, …)"| MQTT
-    CERBO["Cerbo Venus MQTT<br/>system/battery/MPPT/vebus/acload"] -->|N/… live tiles| MQTT
-    DP -.->|"N/&lt;portal&gt;/tank/… /pump/…"| MQTT
-    MQTT -.->|subscribe| WS
-    WS -->|push state| UI
-    UI --> BROWSER & MOBILE
+## Start locally
+
+Requirements: Python 3.12 or newer and `uv`. The checkout already contains the recorded Vue assets; no frontend build is needed for a normal backend run.
+
+```sh
+git clone https://github.com/victron-venus/inverter-dashboard.git
+cd inverter-dashboard
+uv sync --locked
+# Safe first start: loopback web listener, no native source.
+GATEWAY_ENABLED=false uv run --locked inverter-dashboard --mqtt-host ""
 ```
 
-Live grid / consumption / battery / solar / loads / setpoint come from **Cerbo
-Venus MQTT** (same path as [inverter-desktop](https://github.com/victron-venus/inverter-desktop))
-**and/or** remote **[inverter-gateway](https://github.com/victron-venus/inverter-gateway)**
-(`GATEWAY_ENABLED` + `GATEWAY_URL` → poll `/v1/snapshot`).
+Open `http://127.0.0.1:8080`. No configured source means no live measurements. Before allowing remote access, set a strong `DASHBOARD_SECRET` and configure HTTPS. An empty secret leaves the dashboard's management endpoints unprotected; loopback is the default bind, not an authentication mechanism.
 
-**Data-source precedence** (exclusive live path, desktop-aligned):
+To connect to your system, configure **one** of these paths in a protected environment file or service environment:
 
-1. Only `MQTT_HOST` → Cerbo MQTT client.
-2. Only IGW (`GATEWAY_ENABLED` + `GATEWAY_URL`) → snapshot poller.
-3. Both configured → TCP-probe MQTT; if the broker responds, use MQTT;
-   otherwise use IGW. Dual-path may fail over MQTT→IGW and later recover
-   when MQTT is reachable again.
-4. Neither → no live telemetry source.
+- MQTT: `MQTT_HOST`, `MQTT_PORT` (1883 by default), and `CERBO_PORTAL_ID`. Add `MQTT_USERNAME`/`MQTT_PASSWORD` and verified TLS where required.
+- IGW: `MQTT_HOST=""`, `GATEWAY_ENABLED=true`, `GATEWAY_URL=https://gateway.example.com`, and `GATEWAY_API_TOKEN`. Add both Cloudflare Access credentials only if that route requires them.
+- Both: a reachable MQTT broker is preferred; IGW supplies failover. To deliberately keep IGW primary, leave `MQTT_HOST` empty.
 
-Production on `worker-1` clears `MQTT_HOST` so IGW stays primary (one Cerbo MQTT
-client on Synology). Local/dev and optional ConfigMaps may set both.
-`inverter/state` still carries daemon-only extras (`daily_stats`,
-`solar_forecast`, flags, …) when MQTT is used; IGW mode maps Cerbo live tiles
-only (daemon extras need HA overlay or a separate source).
+Use your own endpoint and GX portal ID; the `.example.com` names in this documentation are placeholders. Native MQTT needs a configured portal for reliable startup on a silent broker. IGW accepts an HTTPS origin, not a path prefix or redirect. [Configuration and precedence](docs/configuration.md) explains every supported group and persistence.
 
-### Direct Cerbo telemetry
+## Containers and packaged executables
 
-Point `MQTT_HOST` at the Cerbo broker and set `CERBO_PORTAL_ID` to the GX's VRM
-portal ID (shown in its VRM settings). Local MQTT access must be enabled on the GX.
-The dashboard subscribes to that portal's native topics before publishing an empty
-`R/<portal>/keepalive` to request a full refresh. Further keepalives run every
-45 seconds with `suppress-republish`, so an unchanged system does not repeatedly
-send its entire tree. Reconnects invalidate old live observations and request a
-fresh tree.
+Choose a reviewed [release](https://github.com/victron-venus/inverter-dashboard/releases), its matching checksums and channel deliberately. Beta/RC releases are previews. The ZIP packages include the Python runtime and UI for Linux x86_64, macOS arm64/x86_64 and Windows x86_64. Verify the ZIP against its `.sha256` file before extracting, then run `inverter-dashboard --help` (or `inverter-dashboard.exe --help`). Keep configuration and writable state outside replaceable binaries.
 
-When the portal is omitted, the dashboard can learn it from native `system/.../Serial`,
-heartbeat or keepalive notifications, or legacy `inverter/portal`. Modern Venus
-MQTT notifications are not retained, so a silent broker cannot be discovered
-reliably until another client starts notifications. **Configure `CERBO_PORTAL_ID`
-for unattended startup**, and whenever the broker's ACL requires portal-scoped
-subscriptions. A selected portal stays fixed; another portal's notifications
-cannot mix into this dashboard.
+For containers, use a pinned image digest from your approved registry. The public [Compose example](docker-compose.yml), [Portainer example](portainer-stack.yml) and [k3s runbook](deploy/k3s/README.md) require local adaptation; they are not production-specific configuration. Publish the container port explicitly, set `HOST=0.0.0.0` inside the container when needed, and protect the exposed route with TLS and dashboard authentication. Runtime UID/GID is 1000; provision readable configuration and writable private state for that identity.
 
-The same reducer handles MQTT notifications and complete IGW snapshots:
+Set `INVERTER_DASHBOARD_SETTINGS_FILE=/var/lib/inverter-dashboard/settings/dashboard_settings.json` on a persistent writable volume if `/app/config` is read-only. With Web Push enabled, use a separate `WEB_PUSH_DATA_DIR=/var/lib/inverter-dashboard/notifications` on that volume and one application process/replica. Preserve it across upgrades; it contains the VAPID identity, subscriptions and deduplication state. Do not mount private state below the static asset directory.
 
-- Grid and consumption support L1, L2 and L3; systemcalc is preferred, with grid
-  meter and connected VE.Bus input fallbacks when native source identity is mains
-  or shore power. Generator input is not grid. VE.Bus output alone is not total
-  consumption; systemcalc consumption is required to account for the site topology.
-- Battery headline readings prefer systemcalc's selected battery measurements.
-  The explicitly selected battery instance, or a single unambiguous battery service,
-  provides a fallback. Measured SoC is used;
-  it is never guessed from a fixed pack voltage range. Per-device tiles include
-  identity, temperature, time remaining and cell-voltage diagnostics when available.
-- Solar combines DC MPPT and AC PV, without counting device and system totals twice.
-  Published totals, including zero, take priority over summed phase powers.
-- AC loads use native device names, with instance suffixes for duplicate names.
-- Null values, service removal and snapshot omissions invalidate affected readings.
-  Invalid JSON and nonnumeric measurements are ignored. `telemetry_available`
-  distinguishes missing readings from measured zero; stale controller mirrors
-  cannot restore a native reading that became unavailable.
+## Home Assistant and appliance setup
 
-### Water and EV
+Run `bash scripts/init-config.sh` once, then edit the ignored `local_config.py`. For containers, mount it in `INVERTER_DASHBOARD_CONFIG`. `HA_URL`, `HA_TOKEN` and `HA_DIRECT_CONTROLS=True` enable the configured direct HA integration. Keep the file private; never commit a real token.
 
-Water data comes from [dbus-pump](https://github.com/victron-venus/dbus-pump) through
-native `tank` and `pump` topics. `Level` is a percentage, including values below
-1%; pump `State`/`Status` and `Mode` are read directly. Configure
-`WATER_TANK_INSTANCE`, `WATER_PUMP_INSTANCE` and `WATER_VALVE_INSTANCE` to match
-that bridge (defaults 21/1/2).
+`HA_SWITCH_ENTITIES` is a dictionary keyed by stable Home button names. Each value may be an entity ID string, an `(entity, label)` pair, or an object with `entity`, `label`, `order` and `enabled`. An empty dictionary (`{}`) means no Home buttons; disabled entries are not displayed, polled or permitted as toggle targets. Use your actual entities rather than copying somebody else's installation. Native power, Water, EV and controller policy fields retain their own owners and cannot be replaced with HA mirrors.
 
-With direct Cerbo MQTT connected, the dashboard can set the configured pump or
-valve to Auto (0), forced on (1), or forced off (2) through its native writable
-`W/<portal>/pump/<instance>/Mode` path. Controls are enabled only after that
-device's Mode is available; the displayed state changes when Cerbo confirms it.
-Gateway-only and public views remain read-only for water controls. Home Assistant
-switches and controller commands are not used for these overrides; automation
-continues to run in dbus-pump.
+Map your own `HA_APPLIANCE_ENTITIES` for dishwasher/washer/dryer data. A card does not become a reliable active-state indicator merely because a timer entity exists. Visibility preferences and source availability still apply; a shared outlet meter is not an individual appliance measurement. [The configuration guide](docs/configuration.md#home-assistant) includes a minimal example and rich-entity options.
 
-Vehicle SoC and power come from `ev/<EV_INSTANCE>` (default 22), and wallbox power
-from `evcharger/<EVCHARGER_INSTANCE>` (default 40). Vehicle power is watts;
-`ev_charging_kw` is kilowatts. These fields do not require a Home Assistant relay
-or a full `inverter/state` payload.
+## Notifications and safety
 
-## Home Assistant integration
+In-app banners use the source occurrence time, not the time you reconnected. Unknown times remain unknown. Web Push is opt-in: set `WEB_PUSH_ENABLED=true`, provide durable private storage, then enable it through the browser's notification settings. The test button confirms queuing, not OS display. Supported server platforms, event priming, expiry, provider restrictions and troubleshooting are documented in [Notifications](docs/notifications.md).
 
-`inverter/state` remains the source of controller-specific fields such as
-`daily_stats`, `solar_forecast`, `ess_mode`, `booleans`, `dry_run`, limits and uptime.
-The slim controller no longer forwards every appliance or HA entity. Configure
-`HA_APPLIANCE_ENTITIES` in `local_config.py` to read the desired appliances directly
-from HA. `HA_DIRECT_CONTROLS=True` additionally enables explicitly configured HA
-switches and buttons. Use only entities owned by HA; controller policy flags and
-native Cerbo power, battery, EV and water readings keep their own sources.
+Commands require a connected current source, recent authoritative observations and the appropriate capability. Switching source invalidates old callbacks and pending work. Do not automate around a disabled control or retry an uncertain physical command blindly. Setpoint Override is intentionally independent of DRY mode and remains controller-owned until stopped; use the explicit stop action to clear it. [Architecture and command boundaries](docs/architecture.md) describe acknowledgements and failure behavior.
 
-HA is optional for native energy monitoring. IGW snapshots contain live device
-telemetry; controller-only history and forecasts are unavailable through IGW unless
-a separate source supplies them.
+HTTPS clients validate certificates and hostnames; configure a trusted private CA instead of disabling verification. See [TLS policy](docs/tls-policy.md) and [Security](SECURITY.md). Scrub credentials, endpoint capabilities, private addresses and tokens from issue reports and logs. Legacy token-in-URL access can leak through browser history or proxy logs; prefer a protected same-origin deployment and header-based API clients.
 
-## Deploy to k3s (node `worker-1`)
+## Troubleshooting
 
-Python / multi-arch image for NAS and k3s (prefer this over `inverter-dashboard-go` for cluster workers).
+- `/health/live` checks the HTTP process only. An HTTP 200 does not prove fresh Cerbo or HA data.
+- `/api/state` returns health/connectivity information without authentication, and adds live state when authorized. With a configured secret, a missing token can explain an apparently empty fallback response.
+- If IGW should be primary, check that `MQTT_HOST` is empty. For direct MQTT, verify the portal, broker permissions and native keepalive path.
+- A disabled control can mean stale data, unsupported capability, unavailable device or an absent direct HA connection. It should not be made clickable by bypassing those checks.
+- Failed settings saves usually require checking the configured writable path, permissions and free space. Replacing a pod with ephemeral storage loses local preferences.
+- If the UI appears old, compare the served build/source manifest with the approved release before clearing browser data. Preserve notification subscriptions and private server state.
 
-Portable examples and the local configuration workflow are in
-[`deploy/k3s/`](deploy/k3s/). Copy the manifests into `.local-private/` and set your
-worker, gateway URL, portal identifier and ingress host there before deployment.
-The example worker is `worker-1`; the namespace is `inverter-dashboard`.
+More diagnosis steps are in the [wiki troubleshooting guide](docs/wiki/Troubleshooting.md). Never attach raw stores, private configuration or access tokens to a public issue.
 
-Create real Secrets out-of-band and apply your configured local copy as described
-in the runbook. The placeholder Secret is excluded from Kustomize resources.
+## Documentation and development
 
-- Image: `alvit/inverter-dashboard` on Docker Hub. Registry publication promotes approved stable OCI assets; see the [operator runbook](docs/release-workflow.md).
-- For IGW-only deployments, use your gateway endpoint and `MQTT_HOST=""`.
-  Local/dev can use `MQTT_HOST`, or configure both paths for MQTT-first fallback.
-  Set `CERBO_PORTAL_ID` locally for native MQTT bootstrap and configure water/EV instances separately.
-- The public Ingress host is a documentation placeholder; configure your own DNS and TLS locally.
+- [Configuration](docs/configuration.md), [architecture](docs/architecture.md), [notifications](docs/notifications.md), [language support](docs/i18n.md)
+- [Repository wiki](docs/wiki/Home.md), [developer guide](docs/development.md), [contributing](CONTRIBUTING.md)
+- [Frontend provenance](docs/frontend-assets.md), [TLS policy](docs/tls-policy.md), [OpenSSF evidence](docs/openssf-evidence.md), [RC-only fuzzing](docs/fuzzing.md)
 
-## Configuration Reference
-
-In `local_config.py` (created via [`scripts/init-config.sh`](scripts/init-config.sh)):
-
-```python
-# Default: MQTT-only mode (recommended)
-HA_DIRECT_CONTROLS = False
-
-# Direct polling mode (diagnostic only — not recommended)
-HA_DIRECT_CONTROLS = True
-HA_URL = "https://homeassistant.local:8123"
-HA_TOKEN = "REPLACE_WITH_LONG_LIVED_ACCESS_TOKEN"
-
-# HA entity mappings (used by both modes)
-HA_BOOLEAN_ENTITIES = {
-    "only_charging": "input_boolean.only_charging",
-}
-HA_SWITCH_ENTITIES = {
-    "home_no_feed": "input_boolean.no_feed",
-    "home_house_support": "input_boolean.house_support",
-}
-```
-
----
+Run `bash scripts/ci.sh` for the repository's authoritative validation. Use isolated fixtures; unit tests do not authorize real actuator commands. Backend changes and shared Vue changes have separate source/release identities. Do not edit generated minified assets to fix a frontend defect.
 
 <!-- ci-release-process:start -->
 ## Release process
@@ -198,327 +101,12 @@ HA_SWITCH_ENTITIES = {
 See the [release strategy](RELEASING.md) for validation, nightly, beta, RC and stable promotion rules, and the [operator runbook](docs/release-workflow.md) for local commands.
 <!-- ci-release-process:end -->
 
-### Run a standalone dashboard
+The [MIT license](LICENSE) applies. Report vulnerabilities privately through [SECURITY.md](SECURITY.md).
 
-Download a ZIP and its matching `.sha256` file from the
-[latest stable release](https://github.com/victron-venus/inverter-dashboard/releases/latest):
+## Browser compatibility
 
-- Linux x86_64: `inverter-dashboard-linux-x86_64.zip` (built on Ubuntu 24.04).
-- macOS Intel: `inverter-dashboard-macos-x86_64.zip`.
-- macOS Apple Silicon: `inverter-dashboard-macos-arm64.zip`.
-- Windows x86_64: `inverter-dashboard-windows-x86_64.zip`.
+The [browser acceptance suite](docs/browser-compatibility.md) checks the embedded SPA across Linux, Windows and macOS. Release qualification additionally tests the actual packaged backend with isolated devices and binds the wider browser matrix to the frontend bytes served by that package. The [native browser and notification runbook](docs/native-browser-acceptance.md) separates Safari/device/PWA observations from browser-engine emulation; an accepted push request alone does not prove a displayed system notification.
 
-The executable includes Python, its runtime dependencies, and the Vue web
-interface. You do not need a source checkout, Python installation, or frontend
-build. Extract the archive into a directory where you keep dashboard settings.
+## Project practices
 
-On Linux or macOS, make the extracted file executable and start it with your
-Cerbo's reachable address in place of `CERBO_IP`:
-
-```sh
-chmod +x inverter-dashboard
-./inverter-dashboard --mqtt-host CERBO_IP --port 8080
-```
-
-On Windows, open PowerShell in the extracted directory:
-
-```powershell
-.\inverter-dashboard.exe --mqtt-host CERBO_IP --port 8080
-```
-
-Open `http://127.0.0.1:8080` in your browser. The web server binds to loopback by
-default. Existing MQTT, gateway, and authentication settings also apply to the
-standalone executable; set `DASHBOARD_SECRET` before enabling remote access with
-`HOST`. Use `--help` to see the available command-line options.
-
-To verify a download, keep the ZIP beside its checksum file and use
-`sha256sum --check <archive>.sha256` on Linux or
-`shasum -a 256 --check <archive>.sha256` on macOS. On Windows, compare
-`Get-FileHash <archive>.zip -Algorithm SHA256` with the matching checksum file.
-
----
-
-## Completed Features
-
-- ✅ **Release packaging**: Candidate artifacts and checksums; see the [release strategy](RELEASING.md).
-- ✅ **Async MQTT Migration**: Refactored `mqtt_handler.py` to use `aiomqtt` (asyncio wrapper for paho-mqtt) for non-blocking I/O in the FastAPI event loop
-- ✅ **Ultra-Slim Multi-Arch Docker Image**: Refactored `Dockerfile` using `uv` (fast Python package installer) and multi-stage builds to reduce image size to ~40MB (achieved 84MB from 149MB - further reduction needs distroless/scratch base)
-- ✅ **Static Vue Asset Mounting**: Added FastAPI StaticFiles mounting route for `inverter-dashboard-vue` compiled dist assets
-
----
-
-## Features
-
-- Real-time power monitoring (Grid, Solar, Battery, Consumption)
-- Interactive controls via WebSocket
-- Live power charts with ECharts
-- EV charging status
-- Water system monitoring (dbus-pump via Cerbo MQTT)
-- Home automation controls
-- Mobile-friendly responsive UI
-
-## Quick Start
-
-### Docker (Recommended)
-
-```bash
-docker run -d \
-  --name inverter-dashboard \
-  -p 8080:8080 \
-  -e MQTT_HOST=192.0.2.10 \
-  alvit/inverter-dashboard:latest
-```
-
-### Docker Compose
-
-```yaml
-version: '3.8'
-services:
-  dashboard:
-    image: alvit/inverter-dashboard:latest
-    ports:
-      - "8080:8080"
-    environment:
-      - MQTT_HOST=192.0.2.10
-      - MQTT_PORT=1883
-    restart: unless-stopped
-```
-
-### Portainer Stack
-
-See [portainer-stack.yml](portainer-stack.yml) for Portainer deployment. Set
-`MQTT_HOST` to your broker through a local environment file or the deployment UI.
-The checked-in `mqtt.example.com` default and documentation addresses are
-placeholders; keep real broker addresses out of commits.
-
-## Configuration
-
-| Environment Variable | Default | Description |
-|---------------------|---------|-------------|
-| `MQTT_HOST` | `Cerbo` | Cerbo/LAN MQTT broker. Empty/`""` disables MQTT (IGW-only). May coexist with IGW. |
-| `MQTT_PORT` | `1883` | MQTT broker port |
-| `GATEWAY_ENABLED` | `false` | Enable remote inverter-gateway snapshot polling (coexists with MQTT; see precedence above) |
-| `GATEWAY_URL` | _(empty)_ | IGW base URL, e.g. `https://gateway.example.com` |
-| `GATEWAY_ACCESS_CLIENT_ID` | _(empty)_ | Cloudflare Access service-token client id |
-| `GATEWAY_ACCESS_CLIENT_SECRET` | _(empty)_ | Cloudflare Access service-token client secret |
-| `GATEWAY_API_TOKEN` | _(empty)_ | Bearer token (`Authorization: Bearer …`) matching gateway `GATEWAY_API_TOKEN` |
-| `GATEWAY_POLL_INTERVAL` | `2` | Seconds between `/v1/snapshot` polls |
-| `WEB_PORT` | `8080` | Web server port (inside the container) |
-| `INVERTER_DASHBOARD_CONFIG` | `/app/config` | Host folder mounted read-only: `local_config.py` and optional TLS files |
-| `CERBO_PORTAL_ID` | *(empty)* | VRM portal ID for scoped native subscriptions and immediate bootstrap. Required on a silent broker; otherwise passive discovery is available. |
-| `WATER_TANK_INSTANCE` / `WATER_PUMP_INSTANCE` / `WATER_VALVE_INSTANCE` | `21` / `1` / `2` | D-Bus device instances on the GX (must match dbus-pump) |
-
-### Secrets (`local_config.py`) + optional HTTPS
-
-Committed template only: [`local_config.example.py`](local_config.example.py). Your real file is **`local_config.py`** in the **repository root** (next to `server.py`) — **gitignored** (never push). There is no separate `config/` folder in the repo.
-
-If Cerbo **inverter-control** uses **`MQTT_SLIM_STATE`** (slim `inverter/state`), dishwasher/washer/dryer fields are omitted from MQTT — add **`HA_APPLIANCE_ENTITIES`** in **`local_config.py`** so the dashboard polls those sensors from Home Assistant (same keys as full MQTT state).
-
-**Synology NAS (deploy path used in this repo):**
-
-| Location | Purpose |
-|---------|---------|
-| `/volume1/docker/inverter-dashboard/config` | **On the NAS host only:** a folder that is **bind-mounted** read-only into the container as **`/app/config`**. Put **`local_config.py`** here together with optional **`dashboard.crt`** / **`dashboard.key`**. The folder name on disk is convention (matches [`docker-compose.yml`](docker-compose.yml) / [`portainer-stack.yml`](portainer-stack.yml)); it is **not** a `config/` directory inside the Git clone. |
-
-- **After clone (any machine):** `./scripts/init-config.sh` creates **`./local_config.py`** from the example; fill in **`HA_TOKEN`** / **`HA_URL`** (typically the same long-lived token as inverter-control **`secrets.py`**).
-- **`postinstall.sh`** (in repo root): run **on your Mac/PC** (not on the NAS). Put **`Host synology`** (user, hostname, keys) in **`~/.ssh/config`**, then simply **`./postinstall.sh`** — it runs **`ssh synology`** by default (override with **`SYNOLOGY_SSH`** only if you use another alias).
-
-  Expects **passwordless `sudo`** on the NAS for **`docker` / `docker compose`** and for writing under **`/volume1/docker/...`**. Files are pushed with **`ssh` + stdin** (not `scp`), so it still works if Synology has disabled the SFTP/SCP subsystem. Then **`sudo install`** from a temp dir. Env: **`SYNOLOGY_SSH`**, **`REMOTE_BASE`**, **`SOURCE_CONFIG`** (defaults to **repo root** next to **`postinstall.sh`**), **`STACK_FILE`**, **`DOCKER`** (default **`sudo /usr/local/bin/docker`** — under **`sudo`** DSM often has no **`docker`** in **`PATH`**). On **macOS**, if **`dashboard.crt`** exists next to **`postinstall.sh`** or under **`.certs/`**, the script imports it as trusted when missing: tries **System** keychain (`System.keychain-db` / `System.keychain`), then **login** keychain if needed (**`SKIP_MAC_TRUST=1`** to skip).
-
-If **both** cert files exist in that folder, the **entrypoint enables HTTPS on the same port** as HTTP would use; otherwise HTTP only.
-
-### Command Line Arguments
-
-```bash
-python server.py --mqtt-host 192.0.2.10 --mqtt-port 1883 --port 8080
-```
-
-### HTTPS (why you still see `http://`)
-
-By default the app and the published Docker image listen on **plain HTTP** (port `8080`). Nothing is wrong with your deploy — TLS is not enabled unless you add it.
-
-**Choose one approach:**
-
-1. **Reverse proxy (recommended for production / LAN DNS)**
-   Put **Caddy**, **Traefik**, or **nginx** in front of the container on port **443**, terminate Let’s Encrypt (or your certs) there, and proxy to `http://inverter-dashboard:8080`. You open `https://dashboard.example.com` in the browser; the container keeps HTTP internally.
-
-2. **TLS inside the Python app** (good for quick tests / single host)
-
-   **Docker (recommended layout):** mount your host config folder to **`/app/config`**, put **`dashboard.crt`** and **`dashboard.key`** next to **`local_config.py`**. The entrypoint detects both files and passes **`--ssl-cert`** / **`--ssl-key`** automatically on the **same** port as without TLS (default 8080). Map ports e.g. `"8443:8080"` if you want HTTPS on 8443 externally.
-
-   Generate certs (repo includes a helper):
-
-   ```bash
-   ./scripts/ssl-local-deploy.sh
-   # Optional: TLS_CN=myhost.local ./scripts/ssl-local-deploy.sh
-   ```
-
-   The helper includes **Subject Alternative Name (SAN)** entries (`TLS_CN`, `localhost`, `127.0.0.1`). Browsers require SAN for HTTPS hostname checks; an old cert with **CN-only** can still show “not private” even after trusting — regenerate, copy the new **`dashboard.crt`** / **`dashboard.key`** to the NAS folder that is mounted at **`/app/config`**, redeploy, then trust again (remove the previous cert from Keychain Access if needed).
-
-   Trust the cert on your Mac (`postinstall.sh` does this automatically; the helper also prints `security add-trusted-cert`).
-
-   **Local run (paths arbitrary):**
-
-   ```bash
-   python server.py --mqtt-host … --port 8443 \
-     --ssl-cert .certs/dashboard.crt --ssl-key .certs/dashboard.key
-   ```
-
-   **Docker Compose / Portainer:** host config path (Synology):
-
-   ```yaml
-   volumes:
-     - /volume1/docker/inverter-dashboard/config:/app/config:ro
-   ```
-
-   On a dev PC without `/volume1`, comment out this volume or bind a local folder (e.g. repo root or any directory that contains **`local_config.py`** and optional TLS files) to **`/app/config`** instead.
-
-   If you omit **`dashboard.crt`** / **`dashboard.key`** on the host, the app stays on HTTP.
-
-   The image **`HEALTHCHECK`** uses **`scripts/docker_healthcheck.py`**, which calls **`/api/state`** over HTTP or HTTPS depending on whether `dashboard.crt` + `dashboard.key` exist in the config directory.
-
-3. **`mkcert`** — alternative to OpenSSL for local dev trust; still point the app at the generated `.pem` paths with `--ssl-cert` / `--ssl-key`.
-
-## MQTT Topics
-
-### Subscribed (incoming data)
-
-- `N/<portal>/{system,grid,battery,solarcharger,pvinverter,vebus,acload}/+/#` — native energy measurements and device identity
-- `N/<portal>/{tank,pump,ev,evcharger}/+/#` — water and EV measurements
-- `N/<portal>/platform/+/Notifications/#` and native `Alarms/#` — Victron notifications
-- `inverter/state` — optional controller policy, history, forecasts and legacy compatibility
-- `inverter/portal` — optional legacy portal discovery
-- `inverter/notifications` — controller notification events
-- `CAMERA_TOPIC` — optional configured camera events
-
-The dashboard sends read-only `R/<portal>/keepalive` requests to maintain native
-notifications. Control actions remain separate from telemetry subscription.
-
-### Published (commands)
-- `W/<portal>/pump/<configured-instance>/Mode` — explicit water Auto/on/off overrides (`{"value":0|1|2}`), direct MQTT only
-- `inverter/cmd/toggle` - Toggle boolean entities
-- `inverter/cmd/press` - Press button entities
-- `inverter/cmd/setpoint` - Set power setpoint
-- `inverter/cmd/dry_run` - Toggle dry run mode
-- `inverter/cmd/limits` - Set power limits
-- `inverter/cmd/ess_mode` - Toggle ESS mode
-- `inverter/cmd/loop_interval` - Set control loop interval
-
-## Expected State Format
-
-```json
-{
-  "gt": 150,
-  "g1": 100,
-  "g2": 50,
-  "tt": 2500,
-  "t1": 1500,
-  "t2": 1000,
-  "solar_total": 3500,
-  "battery_soc": 85,
-  "battery_power": -500,
-  "battery_voltage": 52.4,
-  "setpoint": 0,
-  "inverter_state": "Inverting",
-  "dry_run": false,
-  "ess_mode": {
-    "mode_name": "Optimized (with BatteryLife)",
-    "is_external": false
-  },
-  "booleans": {
-    "auto_mode": true,
-    "ev_boost": false
-  },
-  "daily_stats": {
-    "produced_today": 25.5,
-    "produced_dollars": 7.65,
-    "grid_kwh": 2.3
-  }
-}
-```
-
-
-## Development
-
-### Local Setup
-
-```bash
-# Clone repository
-git clone https://github.com/victron-venus/inverter-dashboard.git
-cd inverter-dashboard
-
-# Create virtual environment
-python -m venv venv
-source venv/bin/activate
-
-# Install dependencies
-pip install -r requirements.txt
-
-# Optional: ./local_config.py for Home Assistant direct mode (gitignored)
-./scripts/init-config.sh
-
-# Run
-python server.py --mqtt-host your-mqtt-broker
-```
-
-### Build Docker Image Locally
-
-```bash
-docker build -t inverter-dashboard .
-docker run -p 8080:8080 -e MQTT_HOST=192.0.2.10 inverter-dashboard
-```
-
-## Multi-Architecture Support
-
-Docker images are built for:
-- `linux/amd64` (x86_64)
-- `linux/arm64` (Raspberry Pi 4, Apple Silicon, etc.)
-
-## Documentation
-
-- [System Architecture](./.github/docs/system-architecture.md) - Data flow diagrams, runbook
-
-## Related Projects
-
-This project is part of the Victron Venus OS integration suite:
-
-| Project | Description |
-|---------|-------------|
-| [inverter-control](https://github.com/victron-venus/inverter-control) | Advanced ESS external control system with grid-zero targeting |
-| **inverter-dashboard** (this) | Real-time web dashboard (Python/FastAPI) via MQTT |
-| [inverter-dashboard-go](https://github.com/victron-venus/inverter-dashboard-go) | High-performance Go rewrite of the web dashboard |
-| [inverter-desktop](https://github.com/victron-venus/inverter-desktop) | Native desktop application (Rust/Tauri) for system monitoring |
-| [dbus-mqtt-battery](https://github.com/victron-venus/dbus-mqtt-battery) | MQTT to D-Bus bridge for JBD BMS battery integration |
-| [dbus-tasmota-pv](https://github.com/victron-venus/dbus-tasmota-pv) | Tasmota smart plug integration as a PV inverter on D-Bus |
-| [esphome-jbd-bms-mqtt](https://github.com/victron-venus/esphome-jbd-bms-mqtt) | ESP32 Bluetooth monitor for JBD BMS batteries |
-| [inverter-monitoring](https://github.com/victron-venus/inverter-monitoring) | TIG (Telegraf, InfluxDB, Grafana) monitoring stack |
-| [terraform-github](https://github.com/4alvit/terraform-github) | Infrastructure as Code for the GitHub organization |
-
-## Author
-
-Created by [@4alvit](https://github.com/4alvit)
-
-## License
-
-MIT License - see [LICENSE](LICENSE).
-
----
-
-**Note:** This is a community project and is not affiliated with Victron Energy.
-
-## Contributing
-
-1. Fork the repository
-2. Create a feature branch (`git checkout -b feature-name`)
-3. Commit your changes
-4. Push to the branch (`git push origin feature-name`)
-5. Create a Pull Request
-
-## Support
-
-For issues specific to:
-- **MQTT connectivity**: Check broker reachability and topic subscriptions
-- **WebSocket errors**: Verify port accessibility and firewall settings
-- **Home Assistant integration**: Validate token and entity availability
-- **Docker deployment**: Review container logs and volume mounts
-- **This project**: Open an issue in this repository
+See [architecture, security evidence and roadmap](docs/project-assurance.md), [governance](GOVERNANCE.md), [contributing](CONTRIBUTING.md), [community conduct](CODE_OF_CONDUCT.md) and [security reporting](SECURITY.md).

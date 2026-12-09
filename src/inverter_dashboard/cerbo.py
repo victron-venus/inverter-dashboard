@@ -8,9 +8,19 @@ from __future__ import annotations
 
 import json
 import math
+import time
 from typing import Any
 
 from . import config
+
+# Shared protocol identifiers keep publication and update paths consistent.
+VE_DC_VOLTAGE_PATH = "Dc/0/Voltage"
+VE_DC_CURRENT_PATH = "Dc/0/Current"
+VE_DC_POWER_PATH = "Dc/0/Power"
+VE_MIN_VOLTAGE_CELL_PATH = "System/MinVoltageCellId"
+VE_MAX_VOLTAGE_CELL_PATH = "System/MaxVoltageCellId"
+VE_AC_POWER_PATH = "Ac/Power"
+VE_YIELD_POWER_PATH = "Yield/Power"
 
 CERBO_KINDS = (
     "system",
@@ -24,8 +34,35 @@ CERBO_KINDS = (
     "pump",
     "ev",
     "evcharger",
+    "settings",
 )
-KEEPALIVE_INTERVAL_SECS = 45
+KEEPALIVE_INTERVAL_SECS = 20
+NATIVE_FRESHNESS_SECS = 120
+NATIVE_EV_KEYS = frozenset(
+    {
+        "car_soc",
+        "ev_power",
+        "car_charging_power",
+        "ev_charging_kw",
+        "ev_charging_power",
+        "ev_present",
+        "evcharger_present",
+        "discovered_water_ev",
+    }
+)
+NATIVE_SECTION_KEYS = NATIVE_EV_KEYS | frozenset(
+    {
+        "battery_soc",
+        "loads",
+        "load_names",
+        "water_level",
+        "water_valve",
+        "pump_switch",
+        "water_valve_mode",
+        "pump_mode",
+        "water_pump_mode",
+    }
+)
 CERBO_OWNED_KEYS = frozenset(
     {
         "g1",
@@ -37,6 +74,9 @@ CERBO_OWNED_KEYS = frozenset(
         "t3",
         "tt",
         "grid_available",
+        "grid_l1_available",
+        "grid_l2_available",
+        "grid_l3_available",
         "bv",
         "bc",
         "bp",
@@ -60,13 +100,20 @@ CERBO_OWNED_KEYS = frozenset(
         "setpoint",
         "inverter_state",
         "ev_power",
+        "car_charging_power",
         "car_soc",
         "ev_charging_kw",
+        "ev_charging_power",
+        "ev_present",
+        "evcharger_present",
+        "discovered_water_ev",
+        "ess_mode",
         "water_level",
         "water_valve",
         "pump_switch",
         "water_valve_mode",
         "pump_mode",
+        "water_pump_mode",
     }
 )
 COLLECTION_DEFAULTS = {
@@ -79,7 +126,11 @@ COLLECTION_DEFAULTS = {
     "pv_inverter_powers": [],
     "loads": {},
     "load_names": {},
+    "discovered_water_ev": [],
+    "ev_present": False,
+    "evcharger_present": False,
 }
+ESS_PATHS = ("Settings/CGwacs/Hub4Mode", "Settings/CGwacs/BatteryLife/State")
 INVERTER_STATES = {
     0: "Off",
     1: "Low Power",
@@ -97,9 +148,9 @@ INVERTER_STATES = {
 }
 BATTERY_PATHS = {
     "Soc": "soc",
-    "Dc/0/Voltage": "voltage",
-    "Dc/0/Current": "current",
-    "Dc/0/Power": "power",
+    VE_DC_VOLTAGE_PATH: "voltage",
+    VE_DC_CURRENT_PATH: "current",
+    VE_DC_POWER_PATH: "power",
     "Dc/0/Temperature": "temperature",
     "System/MinCellVoltage": "min_cell_voltage",
     "System/MaxCellVoltage": "max_cell_voltage",
@@ -121,11 +172,17 @@ def number(value: Any) -> float | None:
     return None
 
 
+def voltage_soc(voltage: float) -> int:
+    """Desktop bank SoC: 40–54.4 V, clamped, with Rust's half-up rounding."""
+    percent = min(100.0, max(0.0, (voltage - 40.0) / (54.4 - 40.0) * 100.0))
+    return math.floor(percent + 0.5)
+
+
 def parse_cerbo_payload(payload: bytes) -> Any:
     """Return the Venus ``value`` field, or None for malformed messages."""
     try:
         data = json.loads(payload)
-    except (ValueError, UnicodeDecodeError):
+    except ValueError:
         return None
     return data.get("value") if isinstance(data, dict) else None
 
@@ -174,6 +231,179 @@ def _identity(instance: str, leaves: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _invalid_grid_keys(kind: str, path: str) -> set[str]:
+    keys: set[str] = set()
+    for i in (1, 2, 3):
+        if path in (f"Ac/L{i}/Power", f"Ac/ActiveIn/L{i}/Power", f"Ac/ActiveIn/L{i}/P"):
+            keys.update((f"g{i}", "gt"))
+    if kind == "grid" and path == VE_AC_POWER_PATH:
+        keys.add("gt")
+    return keys
+
+
+def _invalid_water_keys(instance: str, path: str) -> set[str]:
+    keys: set[str] = set()
+    if instance == str(config.WATER_PUMP_INSTANCE):
+        keys.update(("pump_mode", "water_pump_mode") if path == "Mode" else ("pump_switch",))
+    elif instance == str(config.WATER_VALVE_INSTANCE):
+        keys.update(("water_valve_mode",) if path == "Mode" else ("water_valve",))
+    return keys
+
+
+def _invalid_system_keys(path: str) -> set[str]:
+    keys: set[str] = set()
+    for i in (1, 2, 3):
+        if path == f"Ac/Grid/L{i}/Power":
+            keys.update((f"g{i}", "gt"))
+        if path in (
+            f"Ac/Consumption/L{i}/Power",
+            f"Ac/ConsumptionOnInput/L{i}/Power",
+            f"Ac/ConsumptionOnOutput/L{i}/Power",
+        ):
+            keys.update((f"t{i}", "tt"))
+    if path == "Dc/Pv/Power":
+        keys.update(("mppt_total", "pv_total", "solar_total"))
+    if path.startswith("Ac/PvOn") and path.endswith("/Power"):
+        keys.update(("pv_inverter_total", "solar_total"))
+    return keys
+
+
+def _invalid_battery_keys(kind: str, path: str) -> set[str]:
+    keys: set[str] = set()
+    if path == ("Dc/Battery/Voltage" if kind == "system" else VE_DC_VOLTAGE_PATH):
+        keys.add("battery_soc")
+    prefix = "Dc/Battery/" if kind == "system" else "Dc/0/"
+    for field, leaf, alias in (
+        ("soc", "Soc", None),
+        ("voltage", "Voltage", "bv"),
+        ("current", "Current", "bc"),
+        ("power", "Power", "bp"),
+    ):
+        expected = "Soc" if field == "soc" and kind == "battery" else prefix + leaf
+        if path == expected:
+            keys.add(f"battery_{field}")
+            if alias:
+                keys.add(alias)
+    return keys
+
+
+def _invalid_service_keys(kind: str, path: str) -> set[str]:
+    keys: set[str] = set()
+    if kind == "solarcharger" and path in (VE_YIELD_POWER_PATH, VE_DC_POWER_PATH):
+        keys.update(("mppt_total", "pv_total", "solar_total"))
+    if kind == "pvinverter" and path.endswith("/Power"):
+        keys.update(("pv_inverter_total", "solar_total"))
+    if kind == "vebus":
+        if path == "State":
+            keys.add("inverter_state")
+        if path.startswith("Hub4/") and path.endswith("/AcPowerSetpoint"):
+            keys.add("setpoint")
+    for service, leaf, fields in (
+        ("ev", "Soc", ("car_soc",)),
+        ("ev", VE_AC_POWER_PATH, ("ev_power", "car_charging_power")),
+        ("evcharger", VE_AC_POWER_PATH, ("ev_charging_kw", "ev_charging_power")),
+        ("evcharger", "Soc", ("car_soc",)),
+        ("tank", "Level", ("water_level",)),
+    ):
+        if kind == service and path == leaf:
+            keys.update(fields)
+    return keys
+
+
+def _charger_entry(instance: str, leaves: dict[str, Any]) -> dict[str, Any]:
+    """Project one solar charger, preserving explicit power before V × I."""
+    entry = _identity(instance, leaves)
+    for path, key in (("Pv/V", "pv_voltage"), (VE_DC_CURRENT_PATH, "current")):
+        if (value := number(leaves.get(path))) is not None:
+            entry[key] = value
+    voltage = number(leaves.get(VE_DC_VOLTAGE_PATH))
+    current = number(leaves.get(VE_DC_CURRENT_PATH))
+    product = voltage * current if voltage is not None and current is not None else None
+    power = _first_number(leaves.get(VE_YIELD_POWER_PATH), leaves.get(VE_DC_POWER_PATH), product)
+    if power is not None:
+        entry["power"] = power
+    return entry
+
+
+def _pv_inverter_entry(instance: str, leaves: dict[str, Any]) -> dict[str, Any]:
+    """Project one PV inverter, preserving aggregate power before phase totals."""
+    entry = _identity(instance, leaves)
+    if (value := _power(leaves)) is not None:
+        entry["power"] = value
+    for path, key in (("Ac/L1/Voltage", "voltage"), ("Ac/L1/Current", "current")):
+        if (value := number(leaves.get(path))) is not None:
+            entry[key] = value
+    return entry
+
+
+def _battery_entry(instance: str, leaves: dict[str, Any]) -> dict[str, Any]:
+    entry = _identity(instance, leaves)
+    for path, key in BATTERY_PATHS.items():
+        if (value := number(leaves.get(path))) is not None:
+            entry[key] = value
+    for path, key in (
+        (VE_MIN_VOLTAGE_CELL_PATH, "min_voltage_cell_id"),
+        (VE_MAX_VOLTAGE_CELL_PATH, "max_voltage_cell_id"),
+    ):
+        value = leaves.get(path)
+        if value is not None and (isinstance(value, str) or number(value) is not None):
+            entry[key] = str(value)
+    if "current" in entry:
+        entry["state"] = state_from_current(entry["current"])
+    if (
+        "power" not in entry
+        and "voltage" in entry
+        and "current" in entry
+        and (power := number(entry["voltage"] * entry["current"])) is not None
+    ):
+        entry["power"] = power
+    if (seconds := entry.get("time_to_go_seconds")) is not None and seconds >= 0:
+        minutes = int(seconds / 60)
+        entry["time_to_go"] = f"{minutes // 60}h {minutes % 60:02d}m"
+    return entry
+
+
+def _apply_bank_shunt(out, system, batteries) -> None:
+    shunts = [entry for entry in batteries if "shunt" in entry.get("name", "").lower()]
+    shunt = next((entry for entry in shunts if "voltage" in entry), shunts[0] if shunts else {})
+    bank_voltage = _first_number(shunt.get("voltage"), system.get("Dc/Battery/Voltage"))
+    if bank_voltage is not None:
+        out["battery_soc"] = voltage_soc(bank_voltage)
+        out["battery_voltage"] = bank_voltage
+    if shunt:
+        for field in ("current", "power"):
+            if field in shunt:
+                out[f"battery_{field}"] = shunt[field]
+
+
+def _apply_ac_phase(out, system, vebus, grid, use_input, i) -> None:
+    """Project one phase while retaining the source precedence and unknown values."""
+    path = f"Ac/Grid/L{i}/Power"
+    if path in system:
+        value = number(system[path])
+    else:
+        value = _first_number(
+            grid.get(f"Ac/L{i}/Power"),
+            vebus.get(f"Ac/ActiveIn/L{i}/P") if use_input else None,
+            vebus.get(f"Ac/ActiveIn/L{i}/Power") if use_input else None,
+        )
+    if path in system or value is not None:
+        out[f"grid_l{i}_available"] = value is not None
+        out[f"g{i}"] = value
+    consumption = _sum_known(
+        [
+            system.get(f"Ac/ConsumptionOnInput/L{i}/Power"),
+            system.get(f"Ac/ConsumptionOnOutput/L{i}/Power"),
+        ]
+    )
+    value = _first_number(
+        system.get(f"Ac/Consumption/L{i}/Power"),
+        consumption,
+    )
+    if value is not None:
+        out[f"t{i}"] = value
+
+
 class CerboOverlayMixin:
     """Native telemetry reducer used by the MQTT server and IGW snapshot path."""
 
@@ -181,11 +411,54 @@ class CerboOverlayMixin:
         self._cerbo_devices: dict[str, dict[str, dict[str, Any]]] = {}
         self._cerbo_claimed_keys: set[str] = set()
         self._cerbo_overlay: dict[str, Any] = {}
+        self._native_observations: dict[str, tuple[float, float]] = {}
+        self._native_last_emit: float | None = None
+        self._water_mode_observations: dict[str, float] = {}
+        self._native_invalidated: set[str] = set()
+
+    def _note_native_observation(self, source: str) -> None:
+        """Record transport receipt, not the sensor's measurement time."""
+        self._native_observations[source] = (time.time(), time.monotonic())
+        self._native_invalidated.discard(source)
+
+    def native_telemetry(self, source: str, connected: bool) -> dict[str, Any]:
+        """Describe native transport freshness independently of controller ticks."""
+        observation = self._native_observations.get(source)
+        quality = "unknown"
+        if observation is not None:
+            quality = (
+                "live"
+                if connected
+                and source not in self._native_invalidated
+                and time.monotonic() - observation[1] <= NATIVE_FRESHNESS_SECS
+                else "stale"
+            )
+        return {
+            "source": source,
+            "observed_at": round(observation[0] * 1000) if observation is not None else None,
+            "timestamp_source": "local_receipt",
+            "quality": quality,
+        }
 
     def clear_cerbo_state(self) -> None:
         """Invalidate observations after disconnect; await a fresh full publish."""
         self._cerbo_devices.clear()
+        self._water_mode_observations.clear()
+        self._native_invalidated.update(self._native_observations)
         self._apply_cerbo_overlays()
+
+    def _snapshot_leaf(self, kind: str, key: Any, value: Any) -> tuple[str, str] | None:
+        if not isinstance(key, str) or "/" not in key:
+            return None
+        instance, path = key.split("/", 1)
+        if (
+            not instance
+            or not path
+            or not self._valid_path_value(kind, path, value)
+            or not self._known_path(kind, path)
+        ):
+            return None
+        return instance, path
 
     def replace_cerbo_snapshot(self, snapshot: dict[str, Any]) -> None:
         """Replace all native leaves from an IGW snapshot, including removals."""
@@ -195,33 +468,41 @@ class CerboOverlayMixin:
             if not isinstance(values, dict):
                 continue
             for key, value in values.items():
-                if not isinstance(key, str) or "/" not in key:
+                leaf = self._snapshot_leaf(kind, key, value)
+                if leaf is None:
                     continue
-                instance, path = key.split("/", 1)
-                if not instance or not path or not self._valid_path_value(kind, path, value):
-                    continue
+                instance, path = leaf
                 devices.setdefault(kind, {}).setdefault(instance, {})[path] = value
                 if value is None:
                     self._claim_invalid_leaf(kind, instance, path)
         self._cerbo_devices = devices
+        self._water_mode_observations = {
+            instance: time.monotonic()
+            for instance, leaves in self._devices("pump")
+            if number(leaves.get("Mode")) in (0, 1, 2)
+        }
+        self._note_native_observation("igw")
         self._apply_cerbo_overlays()
 
     @staticmethod
     def _valid_path_value(kind: str, path: str, value: Any) -> bool:
+        # Invalid connection flags must invalidate an earlier connected device.
+        if path == "Connected":
+            return True
         if value is None or number(value) is not None:
             return True
         return isinstance(value, str) and path in (
             "CustomName",
             "ProductName",
             "Serial",
-            "System/MinVoltageCellId",
-            "System/MaxVoltageCellId",
+            VE_MIN_VOLTAGE_CELL_PATH,
+            VE_MAX_VOLTAGE_CELL_PATH,
             "BatteryService",
             "ActiveBatteryService",
             "AutoSelectedBatteryService",
         )
 
-    def _handle_cerbo_device(self, topic: str, payload: bytes) -> bool:  # pylint: disable=too-many-return-statements
+    def _handle_cerbo_device(self, topic: str, payload: bytes, *, retained: bool = False) -> bool:  # pylint: disable=too-many-return-statements
         parts = topic.split("/")
         if len(parts) < 4 or parts[0] != "N" or not parts[1] or not parts[3]:
             return False
@@ -231,34 +512,81 @@ class CerboOverlayMixin:
         if kind not in CERBO_KINDS:
             return False
         path = "/".join(parts[4:])
+        if kind == "pump" and path == "Mode":
+            # Any current-source report supersedes the old command authority;
+            # only a valid nonretained Mode below can establish it again.
+            self._water_mode_observations.pop(instance, None)
         if not payload:
-            devices = self._cerbo_devices.get(kind, {})
-            if instance not in devices:
+            if not self._remove_cerbo_device(kind, instance):
                 return False
-            # dbus-flashmq clears each service leaf with an empty payload when
-            # the service disappears. Remove it immediately on the first such
-            # notification; JSON {"value": null} invalidates only one leaf.
-            devices.pop(instance)
-        else:
-            if not path:
-                return False
-            try:
-                data = json.loads(payload)
-            except (ValueError, UnicodeDecodeError):
-                return False
-            if not isinstance(data, dict) or "value" not in data:
-                return False
-            value = data["value"]
-            if not self._valid_path_value(kind, path, value):
-                return False
-            if not self._known_path(kind, path):
-                return False
-            self._cerbo_devices.setdefault(kind, {}).setdefault(instance, {})[path] = value
-            if value is None:
-                self._claim_invalid_leaf(kind, instance, path)
+        elif not self._store_cerbo_leaf(kind, instance, path, payload, retained):
+            return False
+        return self._refresh_native_mqtt_state()
+
+    def _remove_cerbo_device(self, kind: str, instance: str) -> bool:
+        """Remove a vanished service on its first empty notification."""
+        devices = self._cerbo_devices.get(kind, {})
+        if instance not in devices:
+            return False
+        # dbus-flashmq clears each service leaf with an empty payload when
+        # the service disappears. Remove it immediately on the first such
+        # notification; JSON {"value": null} invalidates only one leaf.
+        devices.pop(instance)
+        if kind == "pump":
+            self._water_mode_observations.pop(instance, None)
+        return True
+
+    def _store_cerbo_leaf(
+        self, kind: str, instance: str, path: str, payload: bytes, retained: bool
+    ) -> bool:
+        """Accept one validated leaf before updating observation and authority."""
+        if not path:
+            return False
+        try:
+            data = json.loads(payload)
+        except ValueError:
+            return False
+        if not isinstance(data, dict) or "value" not in data:
+            return False
+        value = data["value"]
+        if not self._valid_path_value(kind, path, value):
+            return False
+        if not self._known_path(kind, path):
+            return False
+        self._cerbo_devices.setdefault(kind, {}).setdefault(instance, {})[path] = value
+        self._observe_water_mode(kind, instance, path, value, retained)
+        if value is None:
+            self._claim_invalid_leaf(kind, instance, path)
+        return True
+
+    def _refresh_native_mqtt_state(self) -> bool:
+        """Apply an accepted native change and preserve the footer refresh cadence."""
         before = dict(self.current_state)
+        self._note_native_observation("mqtt")
         self._apply_cerbo_overlays()
-        return self.current_state != before
+        now = time.monotonic()
+        # Refresh the footer for unchanged valid notifications, at most once
+        # per second unless a measurement itself changed.
+        changed = self.current_state != before
+        if changed or self._native_last_emit is None or now - self._native_last_emit >= 1:
+            self._native_last_emit = now
+            return True
+        return False
+
+    def _observe_water_mode(self, kind, instance, path, value, retained) -> None:
+        if kind != "pump":
+            return
+        if path == "Connected" and number(value) != 1:
+            self._water_mode_observations.pop(instance, None)
+        if path == "Mode":
+            self._water_mode_observations.pop(instance, None)
+            if not retained and number(value) in (0, 1, 2):
+                self._water_mode_observations[instance] = time.monotonic()
+
+    def water_mode_fresh(self, instance: str) -> bool:
+        """Only an accepted Mode observation from this source permits a write."""
+        observed = self._water_mode_observations.get(instance)
+        return observed is not None and 0 <= time.monotonic() - observed <= 30
 
     def _claim_invalid_leaf(self, kind: str, instance: str, path: str) -> None:
         """An explicit unknown is authoritative even before the first sample."""
@@ -268,63 +596,23 @@ class CerboOverlayMixin:
             "ev": config.EV_INSTANCE,
             "evcharger": config.EVCHARGER_INSTANCE,
         }
-        if kind in selected_instances and instance != str(selected_instances[kind]):
+        if (
+            kind in selected_instances
+            and selected_instances[kind] is not None
+            and instance != str(selected_instances[kind])
+        ):
             return
         if kind in ("grid", "vebus"):
-            for i in (1, 2, 3):
-                if path in (f"Ac/L{i}/Power", f"Ac/ActiveIn/L{i}/Power", f"Ac/ActiveIn/L{i}/P"):
-                    keys.update((f"g{i}", "gt"))
-            if kind == "grid" and path == "Ac/Power":
-                keys.add("gt")
+            keys.update(_invalid_grid_keys(kind, path))
         if kind == "pump":
-            if instance == str(config.WATER_PUMP_INSTANCE):
-                keys.update(("pump_mode",) if path == "Mode" else ("pump_switch",))
-            elif instance == str(config.WATER_VALVE_INSTANCE):
-                keys.update(("water_valve_mode",) if path == "Mode" else ("water_valve",))
+            keys.update(_invalid_water_keys(instance, path))
         if kind == "system":
-            for i in (1, 2, 3):
-                if path == f"Ac/Grid/L{i}/Power":
-                    keys.update((f"g{i}", "gt"))
-                if path in (
-                    f"Ac/Consumption/L{i}/Power",
-                    f"Ac/ConsumptionOnInput/L{i}/Power",
-                    f"Ac/ConsumptionOnOutput/L{i}/Power",
-                ):
-                    keys.update((f"t{i}", "tt"))
-            if path == "Dc/Pv/Power":
-                keys.update(("mppt_total", "pv_total", "solar_total"))
-            if path.startswith("Ac/PvOn") and path.endswith("/Power"):
-                keys.update(("pv_inverter_total", "solar_total"))
+            keys.update(_invalid_system_keys(path))
         if kind in ("battery", "system"):
-            prefix = "Dc/Battery/" if kind == "system" else "Dc/0/"
-            for field, leaf, alias in (
-                ("soc", "Soc", None),
-                ("voltage", "Voltage", "bv"),
-                ("current", "Current", "bc"),
-                ("power", "Power", "bp"),
-            ):
-                expected = "Soc" if field == "soc" and kind == "battery" else prefix + leaf
-                if path == expected:
-                    keys.add(f"battery_{field}")
-                    if alias:
-                        keys.add(alias)
-        if kind == "solarcharger" and path in ("Yield/Power", "Dc/0/Power"):
-            keys.update(("mppt_total", "pv_total", "solar_total"))
-        if kind == "pvinverter" and path.endswith("/Power"):
-            keys.update(("pv_inverter_total", "solar_total"))
-        if kind == "vebus":
-            if path == "State":
-                keys.add("inverter_state")
-            if path.startswith("Hub4/") and path.endswith("/AcPowerSetpoint"):
-                keys.add("setpoint")
-        for service, leaf, fields in (
-            ("ev", "Soc", ("car_soc",)),
-            ("ev", "Ac/Power", ("ev_power",)),
-            ("evcharger", "Ac/Power", ("ev_charging_kw",)),
-            ("tank", "Level", ("water_level",)),
-        ):
-            if kind == service and path == leaf:
-                keys.update(fields)
+            keys.update(_invalid_battery_keys(kind, path))
+        keys.update(_invalid_service_keys(kind, path))
+        if kind == "settings" and path in ESS_PATHS:
+            keys.add("ess_mode")
         self._cerbo_claimed_keys.update(keys)
 
     @staticmethod
@@ -333,8 +621,8 @@ class CerboOverlayMixin:
             return True
         if kind == "battery":
             return path in BATTERY_PATHS or path in (
-                "System/MinVoltageCellId",
-                "System/MaxVoltageCellId",
+                VE_MIN_VOLTAGE_CELL_PATH,
+                VE_MAX_VOLTAGE_CELL_PATH,
                 "State",
             )
         if kind == "system":
@@ -344,7 +632,13 @@ class CerboOverlayMixin:
                 "AutoSelectedBatteryService",
             )
         if kind == "solarcharger":
-            return path in ("Yield/Power", "Dc/0/Power", "Dc/0/Voltage", "Dc/0/Current", "Pv/V")
+            return path in (
+                VE_YIELD_POWER_PATH,
+                VE_DC_POWER_PATH,
+                VE_DC_VOLTAGE_PATH,
+                VE_DC_CURRENT_PATH,
+                "Pv/V",
+            )
         if kind in ("acload", "pvinverter", "grid"):
             return path.startswith("Ac/")
         if kind == "vebus":
@@ -353,12 +647,16 @@ class CerboOverlayMixin:
             return path == "Level"
         if kind == "pump":
             return path in ("State", "Status", "Mode")
-        return path in ("Soc", "Ac/Power")
+        if kind == "settings":
+            return path in ESS_PATHS
+        return path in ("Soc", VE_AC_POWER_PATH)
 
     def _devices(self, kind: str):
         values = self._cerbo_devices.get(kind, {})
         return [
-            (i, values[i]) for i in sorted(values, key=_sort_key) if values[i].get("Connected") != 0
+            (i, values[i])
+            for i in sorted(values, key=_sort_key)
+            if "Connected" not in values[i] or number(values[i]["Connected"]) == 1
         ]
 
     def _apply_cerbo_overlays(self) -> None:
@@ -372,6 +670,7 @@ class CerboOverlayMixin:
         self._apply_solar(overlay, system)
         self._apply_loads(overlay)
         self._apply_ev_water(overlay)
+        self._apply_ess(overlay)
         setpoints = [vebus.get(f"Hub4/L{i}/AcPowerSetpoint") for i in (1, 2, 3)]
         if (value := _sum_known(setpoints)) is not None:
             overlay["setpoint"] = value
@@ -403,33 +702,16 @@ class CerboOverlayMixin:
             and number(system.get("Ac/ActiveIn/Source")) in (1, 3)
         )
         for i in (1, 2, 3):
-            value = _first_number(
-                system.get(f"Ac/Grid/L{i}/Power"),
-                grid.get(f"Ac/L{i}/Power"),
-                vebus.get(f"Ac/ActiveIn/L{i}/P") if use_input else None,
-                vebus.get(f"Ac/ActiveIn/L{i}/Power") if use_input else None,
-            )
-            if value is not None:
-                out[f"g{i}"] = value
-            consumption = _sum_known(
-                [
-                    system.get(f"Ac/ConsumptionOnInput/L{i}/Power"),
-                    system.get(f"Ac/ConsumptionOnOutput/L{i}/Power"),
-                ]
-            )
-            value = _first_number(
-                system.get(f"Ac/Consumption/L{i}/Power"),
-                consumption,
-            )
-            if value is not None:
-                out[f"t{i}"] = value
+            _apply_ac_phase(out, system, vebus, grid, use_input, i)
         total = _sum_known(out.get(f"g{i}") for i in (1, 2, 3))
         # A meter aggregate is useful when no phase powers were published.
-        if total is None:
+        if total is None and not any(f"Ac/Grid/L{i}/Power" in system for i in (1, 2, 3)):
             total = _power(grid)
         if total is not None:
             out["gt"] = total
             out["grid_available"] = True
+        elif any(f"Ac/Grid/L{i}/Power" in system for i in (1, 2, 3)):
+            out["grid_available"] = False
         elif connected is not None:
             out["grid_available"] = bool(connected)
         total = _sum_known(out.get(f"t{i}") for i in (1, 2, 3))
@@ -439,29 +721,7 @@ class CerboOverlayMixin:
     def _apply_batteries(self, out, system) -> None:
         batteries = []
         for instance, leaves in self._devices("battery"):
-            entry = _identity(instance, leaves)
-            for path, key in BATTERY_PATHS.items():
-                if (value := number(leaves.get(path))) is not None:
-                    entry[key] = value
-            for path, key in (
-                ("System/MinVoltageCellId", "min_voltage_cell_id"),
-                ("System/MaxVoltageCellId", "max_voltage_cell_id"),
-            ):
-                value = leaves.get(path)
-                if value is not None and (isinstance(value, str) or number(value) is not None):
-                    entry[key] = str(value)
-            if "current" in entry:
-                entry["state"] = state_from_current(entry["current"])
-            if (
-                "power" not in entry
-                and "voltage" in entry
-                and "current" in entry
-                and (power := number(entry["voltage"] * entry["current"])) is not None
-            ):
-                entry["power"] = power
-            if (seconds := entry.get("time_to_go_seconds")) is not None and seconds >= 0:
-                minutes = int(seconds / 60)
-                entry["time_to_go"] = f"{minutes // 60}h {minutes % 60:02d}m"
+            entry = _battery_entry(instance, leaves)
             if len(entry) > 1:
                 batteries.append(entry)
         self._batteries = {b["instance"]: b for b in batteries}
@@ -473,7 +733,6 @@ class CerboOverlayMixin:
         if (instance := number(system.get("Dc/Battery/Instance"))) is not None:
             selected = self._batteries.get(str(int(instance)), {})
         for field, path in (
-            ("soc", "Soc"),
             ("voltage", "Voltage"),
             ("current", "Current"),
             ("power", "Power"),
@@ -481,6 +740,9 @@ class CerboOverlayMixin:
             value = _first_number(system.get(f"Dc/Battery/{path}"), selected.get(field))
             if value is not None:
                 out[f"battery_{field}"] = value
+        # The shunt's reported SoC counter is not the main bank percentage.
+        # Keep real device SoCs in batteries, and derive the bank tile locally.
+        _apply_bank_shunt(out, system, batteries)
         for field, alias in (("voltage", "bv"), ("current", "bc"), ("power", "bp")):
             if f"battery_{field}" in out:
                 out[alias] = out[f"battery_{field}"]
@@ -488,16 +750,7 @@ class CerboOverlayMixin:
     def _apply_solar(self, out, system) -> None:
         chargers = []
         for instance, leaves in self._devices("solarcharger"):
-            entry = _identity(instance, leaves)
-            for path, key in (("Pv/V", "pv_voltage"), ("Dc/0/Current", "current")):
-                if (value := number(leaves.get(path))) is not None:
-                    entry[key] = value
-            voltage = number(leaves.get("Dc/0/Voltage"))
-            current = number(leaves.get("Dc/0/Current"))
-            product = voltage * current if voltage is not None and current is not None else None
-            power = _first_number(leaves.get("Yield/Power"), leaves.get("Dc/0/Power"), product)
-            if power is not None:
-                entry["power"] = power
+            entry = _charger_entry(instance, leaves)
             if len(entry) > 1:
                 chargers.append(entry)
         self._chargers = {c["instance"]: c for c in chargers}
@@ -513,12 +766,7 @@ class CerboOverlayMixin:
             out["pv_total"] = mppt
         inverters = []
         for instance, leaves in self._devices("pvinverter"):
-            entry = _identity(instance, leaves)
-            if (value := _power(leaves)) is not None:
-                entry["power"] = value
-            for path, key in (("Ac/L1/Voltage", "voltage"), ("Ac/L1/Current", "current")):
-                if (value := number(leaves.get(path))) is not None:
-                    entry[key] = value
+            entry = _pv_inverter_entry(instance, leaves)
             if len(entry) > 1:
                 inverters.append(entry)
         self._pv_inverters = {p["instance"]: p for p in inverters}
@@ -552,10 +800,7 @@ class CerboOverlayMixin:
                 continue
             name = _text(leaves.get("CustomName")) or _text(leaves.get("ProductName"))
             names[instance] = name or f"AC Load {instance}"
-            key = name or f"ac_load_{instance}"
-            if key in loads:
-                key = f"{key}_{instance}"
-            loads[key] = power
+            loads[instance] = power
             self._acload_powers[instance] = power
             self._acload_names[instance] = names[instance]
         if loads:
@@ -563,22 +808,106 @@ class CerboOverlayMixin:
             out["load_names"] = names
 
     def _apply_ev_water(self, out) -> None:
-        for kind, instance, path, key, scale in (
-            ("tank", config.WATER_TANK_INSTANCE, "Level", "water_level", 1),
-            ("ev", config.EV_INSTANCE, "Soc", "car_soc", 1),
-            ("ev", config.EV_INSTANCE, "Ac/Power", "ev_power", 1),
-            ("evcharger", config.EVCHARGER_INSTANCE, "Ac/Power", "ev_charging_kw", 0.001),
-        ):
-            leaves = dict(self._devices(kind)).get(str(instance), {})
+        tank = dict(self._devices("tank")).get(str(config.WATER_TANK_INSTANCE), {})
+        if (value := number(tank.get("Level"))) is not None:
+            # Victron tank Level is percent, including legitimate 0..1%.
+            out["water_level"] = value
+        self._apply_ev(out)
+        inventory = self._water_ev_inventory()
+        if inventory or "discovered_water_ev" in self._cerbo_claimed_keys:
+            out["discovered_water_ev"] = inventory
+        self._apply_pumps(out)
+
+    def _apply_ev(self, out) -> None:
+        vehicle = self._selected_ev("ev", config.EV_INSTANCE)
+        charger = self._selected_ev("evcharger", config.EVCHARGER_INSTANCE)
+        if "Soc" in vehicle or "Soc" in charger:
+            fallback_soc = charger.get("Soc") if config.EV_INSTANCE is None else None
+            out["car_soc"] = _first_number(vehicle.get("Soc"), fallback_soc)
+        if VE_AC_POWER_PATH in vehicle:
+            vehicle_power = number(vehicle[VE_AC_POWER_PATH])
+            out["ev_power"] = vehicle_power
+            out["car_charging_power"] = vehicle_power
+        if VE_AC_POWER_PATH in charger:
+            power = number(charger[VE_AC_POWER_PATH])
+            out["ev_charging_power"] = power
+            out["ev_charging_kw"] = power / 1000 if power is not None else None
+        for kind, selected in (("ev", vehicle), ("evcharger", charger)):
+            if kind in self._cerbo_devices or f"{kind}_present" in self._cerbo_claimed_keys:
+                out[f"{kind}_present"] = bool(selected)
+
+    def _water_ev_inventory(self) -> list[dict[str, Any]]:
+        inventory = []
+        for kind in ("tank", "pump", "ev", "evcharger"):
+            for instance, leaves in self._devices(kind):
+                inventory.append(self._water_ev_device(kind, instance, leaves))
+        return inventory
+
+    @staticmethod
+    def _water_ev_device(kind: str, instance: str, leaves: dict[str, Any]) -> dict[str, Any]:
+        item = {"kind": kind, **_identity(instance, leaves)}
+        item["instance"] = int(instance) if instance.isdigit() else instance
+        for field, path in (("soc", "Soc"), ("power", VE_AC_POWER_PATH)):
             if (value := number(leaves.get(path))) is not None:
-                # Victron tank Level is percent, including legitimate 0..1%.
-                out[key] = value * scale
+                item[field] = value
+        return item
+
+    def _apply_pumps(self, out) -> None:
         for instance, key, mode_key in (
             (config.WATER_VALVE_INSTANCE, "water_valve", "water_valve_mode"),
             (config.WATER_PUMP_INSTANCE, "pump_switch", "pump_mode"),
         ):
             leaves = dict(self._devices("pump")).get(str(instance), {})
-            if (value := _first_number(leaves.get("State"), leaves.get("Status"))) is not None:
-                out[key] = bool(value)
+            value = number(leaves.get("State" if "State" in leaves else "Status"))
+            if value is not None:
+                out[key] = value >= 0.5
             if (mode := number(leaves.get("Mode"))) in (0, 1, 2):
                 out[mode_key] = int(mode)
+                if mode_key == "pump_mode":
+                    out["water_pump_mode"] = int(mode)
+
+    def _selected_ev(self, kind: str, configured: int | None) -> dict[str, Any]:
+        devices = self._devices(kind)
+        if configured is not None:
+            return dict(devices).get(str(configured), {})
+        usable = [
+            leaves
+            for _, leaves in devices
+            if any(number(leaves.get(path)) is not None for path in ("Soc", VE_AC_POWER_PATH))
+        ]
+        if usable:
+            return usable[0]
+        if devices:
+            return devices[0][1]
+        return {}
+
+    def _apply_ess(self, out) -> None:
+        settings = self._devices("settings")
+        leaves = dict(settings).get("0", settings[0][1] if settings else {})
+        if not any(path in leaves for path in ESS_PATHS):
+            return
+        hub4, battery_life = (number(leaves.get(path)) for path in ESS_PATHS)
+        if (
+            hub4 is None
+            or not hub4.is_integer()
+            or (hub4 == 1 and (battery_life is None or not battery_life.is_integer()))
+        ):
+            out["ess_mode"] = None
+            return
+        mode = int(hub4)
+        name = f"Unknown ({mode})"
+        if mode == 3:
+            name = "External control"
+        elif mode == 1:
+            if battery_life in (0, 10):
+                name = "Optimized without BatteryLife"
+            elif battery_life == 9:
+                name = "Keep batteries charged"
+            else:
+                name = "Optimized (BatteryLife)"
+        out["ess_mode"] = {
+            "hub4_mode": mode,
+            "battery_life_state": int(battery_life) if battery_life is not None else None,
+            "mode_name": name,
+            "is_external": mode == 3,
+        }

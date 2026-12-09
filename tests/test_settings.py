@@ -30,7 +30,8 @@ class TestSettingsStore:
             settings_store.save_settings({"not_a_setting": "x"})
 
     def test_connection_secrets_masked_on_load(self):
-        settings_store.save_settings({"ha_token": "tok123", "mqtt_password": "pw"})
+        # Synthetic test credentials/sentinels; not valid external-service secrets.
+        settings_store.save_settings({"ha_token": "tok123", "mqtt_password": "pw"})  # nosec B105
         masked = settings_store.load_settings(mask_secrets=True)
         assert masked["ha_token"] == "***"
         assert masked["mqtt_password"] == "***"
@@ -41,8 +42,15 @@ class TestSettingsStore:
         with pytest.raises(ValueError, match="must be int"):
             settings_store.save_settings({"mqtt_port": "1883"})
 
-    def test_apply_connection_overrides(self):
+    def test_apply_connection_overrides(self, monkeypatch):
         from inverter_dashboard import config as cfgmod
+        from inverter_dashboard import ha_client
+
+        monkeypatch.setattr(cfgmod, "MQTT_HOST", "initial.example.com")
+        monkeypatch.setattr(cfgmod, "MQTT_PORT", 1883)
+        monkeypatch.setattr(ha_client, "_url", "")
+        monkeypatch.setattr(ha_client, "_token", "")
+        monkeypatch.setattr(ha_client, "_configured", False)
 
         settings_store.save_settings(
             {"mqtt_host": "broker.local", "mqtt_port": 8883, "ha_url": "http://ha:8123"}
@@ -115,7 +123,8 @@ async def test_ws_set_settings_action_persists_and_applies():
     assert websocket_handler.get_ui_settings()["show_ev"] is False
     assert settings_store.load_settings()["show_ev"] is False
 
-    # invalid patch ignored
-    await _dispatch_action("set_settings", {"nope": True}, FakeMqttClient())
+    # Invalid patches are rejected so correlated callers receive an error.
+    with pytest.raises(ValueError):
+        await _dispatch_action("set_settings", {"nope": True}, FakeMqttClient())
     assert "nope" not in websocket_handler.get_ui_settings()
     assert json.dumps(saved) is not None  # silence unused

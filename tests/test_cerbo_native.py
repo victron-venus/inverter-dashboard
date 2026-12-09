@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from inverter_dashboard import config
+from inverter_dashboard import config, server
 from inverter_dashboard.server import MqttState, _keepalive_loop, _subscribe_topics
 
 
@@ -18,23 +18,24 @@ def sample(ms, kind, path, value, instance="0"):
 @pytest.fixture
 def ms(monkeypatch):
     monkeypatch.setattr(config, "CERBO_PORTAL_ID", "site")
+    monkeypatch.setattr(config, "EV_INSTANCE", 22)
+    monkeypatch.setattr(config, "EVCHARGER_INSTANCE", 40)
     return MqttState()
 
 
-def test_native_battery_soc_and_system_priority(ms):
+def test_native_battery_soc_uses_voltage_and_system_power_priority(ms):
     sample(ms, "battery", "ProductName", "48 V LiFePO4", "512")
     sample(ms, "battery", "Soc", 62, "512")
     sample(ms, "battery", "Dc/0/Voltage", 52, "512")
     sample(ms, "battery", "Dc/0/Power", -250, "512")
-    assert ms.current_state["battery_soc"] == 62
+    assert ms.current_state.get("battery_soc") is None
+    sample(ms, "system", "Dc/Battery/Voltage", 47.2)
     sample(ms, "system", "Dc/Battery/Soc", 77)
     sample(ms, "system", "Dc/Battery/Power", 0)
     sample(ms, "battery", "Soc", 63, "512")
-    assert ms.current_state["battery_soc"] == 77
+    assert ms.current_state["battery_soc"] == 50
     assert ms.current_state["battery_power"] == ms.current_state["bp"] == 0
-    sample(ms, "system", "Dc/Battery/Soc", None)
-    assert ms.current_state["battery_soc"] == 63
-    sample(ms, "battery", "Soc", None, "512")
+    sample(ms, "system", "Dc/Battery/Voltage", None)
     assert ms.current_state["battery_soc"] is None
     assert ms.current_state["telemetry_available"]["battery_soc"] is False
 
@@ -47,9 +48,9 @@ def test_metadata_does_not_claim_other_legacy_measurements(ms):
     sample(ms, "ev", "Ac/Power", 1200, str(config.EV_INSTANCE))
     ms._merge_daemon_state({"g1": 13, "battery_soc": 49, "mppt_total": 56, "car_soc": 11})
     assert ms.current_state["g1"] == 13
-    assert ms.current_state["battery_soc"] == 49
+    assert ms.current_state.get("battery_soc") is None
     assert ms.current_state["mppt_total"] == 56
-    assert ms.current_state["car_soc"] == 11
+    assert ms.current_state.get("car_soc") is None
 
 
 def test_null_before_first_native_number_invalidates_legacy(ms):
@@ -109,8 +110,11 @@ def test_grid_meter_fallback_and_disconnected_vebus(ms):
     sample(ms, "system", "Ac/Grid/L1/Power", 0)
     assert ms.current_state["gt"] == 0
     sample(ms, "system", "Ac/Grid/L1/Power", None)
-    assert ms.current_state["gt"] == 20
+    assert ms.current_state["gt"] is None  # current systemcalc invalidation is authoritative
     ms._handle_cerbo_device("N/site/grid/30", b"")
+    assert ms.current_state["gt"] is None
+    ms._handle_cerbo_device("N/site/system/0", b"")
+    sample(ms, "system", "Ac/ActiveIn/Source", 1)
     assert ms.current_state["gt"] == 900
     sample(ms, "vebus", "Ac/ActiveIn/Connected", 0, "276")
     assert ms.current_state["gt"] is None
@@ -160,6 +164,50 @@ def test_native_solar_aggregates_no_double_count_or_stale_legacy_component(ms):
     assert ms.current_state["solar_total"] == 900
 
 
+def test_solar_device_inventory_retains_metadata_and_power_precedence(ms):
+    sample(ms, "solarcharger", "CustomName", "Roof", "290")
+    sample(ms, "solarcharger", "Pv/V", 110, "290")
+    sample(ms, "solarcharger", "Dc/0/Voltage", 50, "290")
+    sample(ms, "solarcharger", "Dc/0/Current", 10, "290")
+    sample(ms, "solarcharger", "Dc/0/Power", 400, "290")
+    sample(ms, "solarcharger", "Yield/Power", 0, "290")
+    sample(ms, "pvinverter", "ProductName", "AC solar", "42")
+    sample(ms, "pvinverter", "Ac/L1/Power", 250, "42")
+    sample(ms, "pvinverter", "Ac/L1/Voltage", 230, "42")
+    sample(ms, "pvinverter", "Ac/L1/Current", 1.2, "42")
+    sample(ms, "pvinverter", "Ac/Power", 0, "42")
+
+    state = ms.current_state
+    assert state["mppt_chargers"] == [
+        {"instance": "290", "name": "Roof", "pv_voltage": 110, "current": 10, "power": 0}
+    ]
+    assert state["pv_inverters"] == [
+        {"instance": "42", "name": "AC solar", "voltage": 230, "current": 1.2, "power": 0}
+    ]
+    assert state["mppt_data"] == state["mppt_chargers"]
+    assert state["pv_inverter_powers"] == state["pv_inverter_individual"] == [0]
+    assert state["solar_total"] == 0
+
+    sample(ms, "solarcharger", "Yield/Power", None, "290")
+    assert ms.current_state["mppt_total"] == 400
+    sample(ms, "solarcharger", "Dc/0/Power", None, "290")
+    assert ms.current_state["mppt_total"] == 500
+    sample(ms, "pvinverter", "Ac/Power", None, "42")
+    assert ms.current_state["solar_total"] == 750
+
+
+def test_solar_product_overflow_does_not_hide_device_or_supply_power(ms):
+    sample(ms, "solarcharger", "CustomName", "Overflow", "290")
+    sample(ms, "solarcharger", "Dc/0/Voltage", 1e308, "290")
+    sample(ms, "solarcharger", "Dc/0/Current", 1e308, "290")
+    charger = ms.current_state["mppt_chargers"][0]
+    assert charger == {"instance": "290", "name": "Overflow", "current": 1e308}
+    assert ms.current_state.get("mppt_total") is None
+    assert ms.current_state.get("solar_total") is None
+    sample(ms, "solarcharger", "Dc/0/Power", 0, "290")
+    assert ms.current_state["mppt_total"] == 0
+
+
 def test_acload_phases_and_duplicate_names_are_stable(ms):
     sample(ms, "acload", "CustomName", "Heater", "81")
     sample(ms, "acload", "ProductName", "Product", "81")
@@ -168,12 +216,13 @@ def test_acload_phases_and_duplicate_names_are_stable(ms):
     sample(ms, "acload", "Ac/L3/Power", 30, "81")
     sample(ms, "acload", "CustomName", "Heater", "82")
     sample(ms, "acload", "Ac/Power", 0, "82")
-    assert ms.current_state["loads"] == {"Heater": 60, "Heater_82": 0}
+    assert ms.current_state["loads"] == {"81": 60, "82": 0}
     sample(ms, "acload", "Ac/Power", 40, "81")
     sample(ms, "acload", "Ac/L1/Power", 500, "81")
-    assert ms.current_state["loads"]["Heater"] == 40
+    assert ms.current_state["loads"]["81"] == 40
     sample(ms, "acload", "CustomName", "", "81")
-    assert ms.current_state["loads"]["Product"] == 40
+    assert ms.current_state["loads"]["81"] == 40
+    assert ms.current_state["load_names"]["81"] == "Product"
 
 
 def test_battery_diagnostics_and_custom_name_priority(ms):
@@ -218,9 +267,9 @@ def test_water_percent_units_modes_and_independent_ev_fields(ms):
     assert ms.current_state["pump_mode"] == 0
     assert ms.current_state["pump_switch"] is False
     assert ms.current_state["water_valve_mode"] == 2
-    assert ms.current_state["water_valve"] is True
+    assert ms.current_state.get("water_valve") is None
     assert ms.current_state["ev_charging_kw"] == pytest.approx(7.2)
-    assert ms.current_state["car_soc"] == 35
+    assert ms.current_state.get("car_soc") is None
 
 
 class Broker:
@@ -311,10 +360,13 @@ async def test_regular_keepalive_suppresses_full_republish(monkeypatch):
     monkeypatch.setattr(asyncio, "sleep", sleep)
     with pytest.raises(asyncio.CancelledError):
         await _keepalive_loop(broker, lambda: "site")
-    assert sleeps == [45, 45]
+    assert sleeps == [20, 20]
+    assert 0 < server.KEEPALIVE_INTERVAL_SECS < 30
     assert broker.events == [
-        ("publish", "R/site/keepalive", '{"keepalive-options":["suppress-republish"]}')
+        ("publish", "R/site/keepalive", '{"keepalive-options":["suppress-republish"]}'),
+        *[("publish", topic, "") for topic in server._water_read_topics("site")],
     ]
+    assert all(event[1].startswith("R/site/") for event in broker.events)
 
 
 @pytest.mark.asyncio
@@ -337,15 +389,17 @@ def test_unknown_or_generator_source_does_not_assume_grid(ms, source):
     assert ms.current_state.get("tt") is None
 
 
-def test_selected_battery_instance_wins_over_name_heuristics(ms):
+def test_selected_battery_reported_soc_cannot_override_voltage_formula(ms):
     sample(ms, "battery", "Soc", 80, "1")
     sample(ms, "battery", "CustomName", "SmartShunt", "1")
     sample(ms, "battery", "Soc", 20, "2")
     assert ms.current_state.get("battery_soc") is None
     sample(ms, "system", "Dc/Battery/Instance", 2)
-    assert ms.current_state["battery_soc"] == 20
+    sample(ms, "system", "Dc/Battery/Voltage", 47.2)
+    assert ms.current_state["battery_soc"] == 50
     sample(ms, "system", "Dc/Battery/Soc", 0)
-    assert ms.current_state["battery_soc"] == 0
+    sample(ms, "battery", "Dc/0/Voltage", 51.2, "1")
+    assert ms.current_state["battery_soc"] == 78
 
 
 @pytest.mark.asyncio
@@ -401,3 +455,96 @@ async def test_empty_leaf_removes_entire_service_without_reviving_legacy(ms):
     assert ms.current_state["batteries"] == []
     assert ms.current_state["battery_voltage"] is None
     assert ms.current_state["battery_soc"] is None
+
+
+@pytest.mark.parametrize("portal", ["", "site/other", "+", "#", "a b", "site\x00"])
+def test_water_read_topics_reject_invalid_portal(portal):
+    assert server._water_read_topics(portal) == []
+
+
+def test_water_read_topics_only_configured_deduplicated_targets(monkeypatch):
+    monkeypatch.setattr(config, "WATER_PUMP_INSTANCE", 7)
+    monkeypatch.setattr(config, "WATER_VALVE_INSTANCE", 7)
+    assert server._water_read_topics("site") == ["R/site/pump/7/Mode"]
+    monkeypatch.setattr(config, "WATER_VALVE_INSTANCE", -1)
+    assert server._water_read_topics("site") == ["R/site/pump/7/Mode"]
+    monkeypatch.setattr(config, "WATER_PUMP_INSTANCE", True)
+    assert server._water_read_topics("site") == []
+
+
+async def test_source_retirement_after_keepalive_prevents_water_reads(monkeypatch):
+    portal = ["site"]
+    broker = Broker()
+    original = broker.publish
+
+    async def publish(topic, payload, **kwargs):
+        await original(topic, payload, **kwargs)
+        portal[0] = ""
+
+    broker.publish = publish
+    count = [0]
+
+    async def sleep(_):
+        count[0] += 1
+        if count[0] == 2:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await _keepalive_loop(broker, lambda: portal[0])
+    assert len(broker.events) == 1
+    assert broker.events[0][1] == "R/site/keepalive"
+
+
+def test_battery_projection_keeps_custom_order_cache_and_shunt_precedence():
+    from inverter_dashboard.cerbo import CerboOverlayMixin
+
+    calls = []
+
+    class OrderedBatteries(CerboOverlayMixin):
+        def _devices(self, kind):
+            calls.append(kind)
+            return [
+                ("9", {"CustomName": "Shunt without voltage", "Dc/0/Current": 99}),
+                ("8", {"CustomName": "Bank shunt", "Dc/0/Voltage": 47.2, "Dc/0/Current": -2}),
+                ("1", {"CustomName": "Selected BMS", "Dc/0/Voltage": 54, "Dc/0/Power": 700}),
+            ]
+
+    state = OrderedBatteries()
+    writes = []
+
+    class ObservedOutput(dict):
+        def __setitem__(self, key, value):
+            writes.append((key, list(state._batteries)))
+            super().__setitem__(key, value)
+
+    output = ObservedOutput()
+    state._apply_batteries(output, {"Dc/Battery/Instance": 1, "Dc/Battery/Power": 1000})
+    assert calls == ["battery"]
+    assert [entry["instance"] for entry in output["batteries"]] == ["9", "8", "1"]
+    assert all(instances == ["9", "8", "1"] for _, instances in writes)
+    assert output["battery_voltage"] == 47.2
+    assert output["battery_current"] == -2
+    assert output["battery_power"] == -94.4
+    assert output["battery_soc"] == 50
+    assert output["bv"] == 47.2
+    assert output["bc"] == -2
+    assert output["bp"] == -94.4
+
+
+def test_battery_projection_omits_overflow_power_and_truncates_time_to_minutes():
+    from inverter_dashboard.cerbo import CerboOverlayMixin
+
+    class ExtremeBattery(CerboOverlayMixin):
+        def _devices(self, kind):
+            assert kind == "battery"
+            return [("1", {"Dc/0/Voltage": 1e308, "Dc/0/Current": 1e308, "TimeToGo": 7260.9})]
+
+    state = ExtremeBattery()
+    output = {}
+    state._apply_batteries(output, {})
+    entry = output["batteries"][0]
+    assert "power" not in entry
+    assert "battery_power" not in output
+    assert entry["time_to_go"] == "2h 01m"
+    assert entry["time_to_go_seconds"] == 7260.9

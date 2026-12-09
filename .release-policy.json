@@ -4,7 +4,8 @@
     "ci.yml",
     "codeql.yml",
     "python-security.yml",
-    "trivy-fs.yml"
+    "trivy-fs.yml",
+    "dependency-review.yml"
   ],
   "artifact_pattern": "release-assets*",
   "local_checks": [
@@ -59,6 +60,52 @@
         "value": "package"
       }
     ],
-    "toolkit_revision": "5671b9a05817576a8ae6bd69cacfb3202c60ad0a"
+    "toolkit_revision": "74bffa9272cdead992a32463b72c5befb412cd96",
+    "required_build_receipts": [
+      "release-inputs-container.json",
+      "release-inputs-linux-x86_64.json",
+      "release-inputs-macos-arm64.json",
+      "release-inputs-macos-x86_64.json",
+      "release-inputs-windows-x86_64.json",
+      "release-inputs-browser-qualification.json"
+    ]
+  },
+  "single_entry_ci": true,
+  "coverage": {
+    "toolkit_ref": "74bffa9272cdead992a32463b72c5befb412cd96",
+    "reports": [
+      {
+        "name": "python",
+        "workflow": "ci.yml",
+        "job": "ci",
+        "path": "coverage.xml",
+        "format": "cobertura",
+        "required": false
+      }
+    ]
+  },
+  "release_notes": "CHANGELOG.md",
+  "toolkit_revision": "74bffa9272cdead992a32463b72c5befb412cd96",
+  "fuzzing": {
+    "toolkit_ref": "74bffa9272cdead992a32463b72c5befb412cd96"
+  },
+  "change_scope": {
+    "documentation_paths": [
+      "GOVERNANCE.md",
+      "README.de.md",
+      "README.fr.md",
+      "README.nl.md",
+      "README.ru.md",
+      "README.uk.md",
+      "images/README.md"
+    ],
+    "required_paths": [
+      "CHANGELOG.md"
+    ],
+    "always_validate_workflows": [
+      "codeql.yml",
+      "python-security.yml",
+      "trivy-fs.yml"
+    ]
   }
 }
