@@ -138,7 +138,12 @@ class CurrentBuildInputsTests(unittest.TestCase):
         self.assertEqual(result["producer"], expected)
         version_receipt.verify_receipt_evidence(result, self.plan, self.output.name,
                                                 self.policy, expected)
-        for changed in ({"run_id": 124}, {"run_attempt": 1},
+        # A failed-only rerun re-executes only the publisher, so the package keeps
+        # the attempt that produced it; a later attempt or another run cannot.
+        version_receipt.verify_receipt_evidence(
+            {**result, "producer": {**expected, "run_attempt": 1}},
+            self.plan, self.output.name, self.policy, expected)
+        for changed in ({"run_id": 124}, {"run_attempt": 3},
                         {"repository": "other/project"}, {"source_sha": "b" * 40}):
             with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "producer attempt"):
                 version_receipt.verify_receipt_evidence(
@@ -415,9 +420,9 @@ class RequiredBuildReceiptsTests(unittest.TestCase):
         self.assertEqual(version_plan.validate_policy(policy)["required_build_receipts"], names)
         version_receipt.verify_required_build_receipts(
             [{"name": name} for name in reversed(names)], policy)
+        mismatched = [{"name": name.lower()} for name in names]
         with self.assertRaisesRegex(ValueError, "inventory differs"):
-            version_receipt.verify_required_build_receipts(
-                [{"name": name.lower()} for name in names], policy)
+            version_receipt.verify_required_build_receipts(mismatched, policy)
 
     def test_malformed_or_ambiguous_policy_names_are_rejected(self):
         invalid = (None, True, 1, "release-inputs-linux.json", {}, [],

@@ -1,15 +1,15 @@
 # Qualified GitHub CLI for release operations
 
-Generated release jobs install official GitHub CLI **2.103.0**, built with **Go 1.27.3**,
+Generated release jobs install official GitHub CLI **2.106.0**, built with **Go 1.27.5**,
 before prepare, candidate publication, stable promotion and final publication.
 `.github/gh/release.json` pins both archive and extracted executable SHA-256 for
 native Linux/macOS amd64/arm64. The checksums were checked against the official
-[release](https://github.com/cli/cli/releases/tag/v2.103.0) and all four binaries
+[release](https://github.com/cli/cli/releases/tag/v2.106.0) and all four binaries
 were inspected with `go version -m`. Source commit:
-`7948e8056e45ac3c729b829e0eafe2d0797a95c6`. The upstream MIT notice is retained in
+`529111a21612ff1e29dc45e567a157df24e0e243`. The upstream MIT notice is retained in
 `.github/gh/LICENSE`; `gh licenses` lists the binary's dependency notices.
 
-The installer requires Go 1.27.4 to run a small standard-library-only HTTPS
+The installer requires Go 1.27.5 to run a small standard-library-only HTTPS
 downloader under `GODEBUG=fips140=on`. It rejects HTTP, HTTPS downgrade redirects,
 more than ten redirects, oversized responses and errors. No operator credential
 is sent to the download endpoint. The installer checks the archive, reads exactly
@@ -19,8 +19,10 @@ version, and atomically replaces the selected output only after validation.
 Go build and requires the same FIPS runtime setting. Unsupported platforms fail.
 
 The downloader compiler is pinned separately from the retained CLI executable.
-Go 1.27.4 includes the standard-library fix for GO-2026-6859; changing this
-bootstrap compiler does not change or requalify the official CLI binaries above.
+That compiler is Go 1.27.5, which includes the standard-library fix for
+GO-2026-6859. The official CLI binaries above embed Go 1.27.4, so they do not
+inherit that fix; changing the bootstrap compiler does not change or requalify
+them.
 
 The downloader makes at most three top-level GET attempts for HTTP 429, 500,
 502, 503 or 504. One 60-second deadline covers all attempts, redirects, response
@@ -66,7 +68,7 @@ an invalid archive never falls back to downloading. Private runner image builds
 use this mode after a bounded, unauthenticated HTTPS download. This does not
 change the online installer's Go-based FIPS transport profile.
 
-For local release helper use, select Go 1.27.4 on PATH, then:
+For local release helper use, select Go 1.27.5 on PATH, then:
 
 ```sh
 export GODEBUG=fips140=on
@@ -120,7 +122,7 @@ transfer timeouts remain terminal. Discarded bytes stay charged to the same
 budget. Recovery does not relax source, manifest, signature, provenance or
 payload validation.
 
-## Scoped dependency assessment — 2026-10-22
+## Scoped dependency assessment for 2.103.0 — 2026-10-22
 
 This covers `gh api`, `gh repo view`, `gh workflow run`, `gh run list` and
 `gh release upload` in the checked-in release helpers. The four official CLI
@@ -146,3 +148,13 @@ Existing FIPS transport requirements, checksum validation and synthetic TLS-chai
 Reassess after an upstream release, a command change or a new advisory. This is
 a scoped assessment of the stated binaries and release operations, not an
 indefinite exception or a blanket clean scan.
+
+## 2.106.0 pin verification — 2026-11-28
+
+The 2.106.0 pin was verified without a new scoped `govulncheck` run: all four
+official artifacts match the archive and executable SHA-256 values in
+`.github/gh/release.json`, `go version -m` reports `go1.27.5` and module
+`v2.106.0` for each, and the binaries import `golang.org/x/net` 0.62.0, which
+closes CVE-2026-78661. The 2026-10-22 assessment above remains the record for
+2.103.0 and is not a claim about 2.106.0; reassess the scoped dependency graph
+for the current pin before treating its OpenPGP conclusion as current.

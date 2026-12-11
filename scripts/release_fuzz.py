@@ -74,6 +74,19 @@ def argv(value: object) -> list[str]:
     return value
 
 
+# Anchored Go selectors ("-run=^$") are literal argv tokens: no shell expands them.
+SAFE_ARGUMENT = re.compile(r"[A-Za-z0-9_./:=+,@%^*~$'\"\[\]{}-]{1,2048}\Z")
+
+
+def reviewed_argv(command: list[str]) -> list[str]:
+    """Only reviewed literal tokens may reach the process launcher."""
+    if not command or len(command) > 128:
+        raise ValueError("Fuzz command must be a bounded argument array")
+    if any(not isinstance(item, str) or SAFE_ARGUMENT.match(item) is None for item in command):
+        raise ValueError("Fuzz command contains a non-literal argument")
+    return list(command)
+
+
 def validate_manifest_shape(data: object) -> None:
     if (
         not isinstance(data, dict)
@@ -211,11 +224,16 @@ def verify_report(directory: Path, root: Path, repository: str, sha: str, run: i
     config = manifest(root)
     expected = {
         "repository": repository, "source_sha": sha,
-        "run_id": run, "run_attempt": attempt, "channel": "rc", "private": False,
+        "run_id": run, "channel": "rc", "private": False,
         "manifest_sha256": hashlib.sha256((root / MANIFEST).read_bytes()).hexdigest(),
         "status": "passed", "network": "isolated",
     }
-    if type(data.get("schema")) is not int or data["schema"] not in {1, 2} or any(type(data.get(k)) is not type(v) or data.get(k) != v for k, v in expected.items()):
+    # A failed-only rerun keeps the campaign an earlier attempt of this same run
+    # recorded; a later attempt, another run or another source never matches.
+    produced = data.get("run_attempt")
+    if (type(data.get("schema")) is not int or data["schema"] not in {1, 2}
+            or type(produced) is not int or not 1 <= produced <= attempt
+            or any(type(data.get(k)) is not type(v) or data.get(k) != v for k, v in expected.items())):
         raise ValueError("Fuzz report identity or outcome mismatch")
     verify_target_inventory(data.get("targets", []), config["targets"])
     verify_preflight_evidence(data, config)
@@ -346,6 +364,7 @@ def split_receipts(receipts: list[dict]) -> tuple[list[dict], list[dict]]:
 
 def execute(command: list[str], cwd: Path, output: Path, timeout: int, isolated: bool) -> tuple[int, float]:
     # Build commands are reviewed source; do not interpolate them into a shell.
+    command = reviewed_argv(command)
     if isolated:
         # Preserve the venv entry point: resolving its symlink selects the base
         # interpreter and silently discards pyvenv.cfg and installed packages.
