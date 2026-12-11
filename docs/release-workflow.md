@@ -61,6 +61,7 @@ Callable validation workflows:
 - `.github/workflows/python-security.yml`
 - `.github/workflows/trivy-fs.yml`
 - `.github/workflows/dependency-review.yml`
+- `.github/workflows/toolkit-drift.yml`
 
 The [release strategy](../RELEASING.md) defines versioning, channels, acceptance,
 ownership, hotfixes and rollback. This document is the operational runbook.
@@ -69,7 +70,7 @@ ownership, hotfixes and rollback. This document is the operational runbook.
 
 During rollout, checks and builds run but public candidate publication is disabled
 until repository variable `RELEASE_CHANNELS_ENABLED=true`. Enable it only after
-required release reviewers are configured and legacy production webhooks have
+the `release` environment exists and legacy production webhooks have
 been migrated. This prevents the first nightly/beta from reaching an old auto-deploy
 handler. Manual beta/RC/stable requests fail with an explicit configuration error
 until enabled; build-only nightlies remain available in Actions artifacts.
@@ -155,8 +156,9 @@ python3 scripts/release.py stable --rc v1.2.3-rc.1 --dry-run
 python3 scripts/release.py stable --rc v1.2.3-rc.1
 ```
 
-Approve the pending `release` environment in GitHub Actions. The publisher checks
-that reviewers are configured, verifies the RC's successful run/attempt, default
+Approve the pending `release` environment in GitHub Actions when the environment
+still asks for reviewers; an environment without that rule starts the publisher
+immediately. The publisher verifies the RC's successful run/attempt, default
 branch ancestry, Release gate, immutable evidence and every payload checksum.
 Stable `vX.Y.Z` copies the tested RC bytes without rebuilding. No override or
 force-tag option exists. Expired/missing evidence requires a new RC. A partial
@@ -259,6 +261,19 @@ python3 scripts/publish_verified.py containers --tag v1.2.3
 # Import the same OCI bytes, then optionally move latest after all version tags exist.
 python3 scripts/publish_verified.py containers --tag v1.2.3 --execute --latest
 ```
+
+Each mapped destination needs a usable login before the payload verification
+downloads anything; otherwise the run stops with
+`No registry credentials for <host>; run docker login for that registry and retry`.
+`docker login` is enough: `credsStore` and `credHelpers` entries are resolved
+through the matching `docker-credential-*` helper, including the
+`https://index.docker.io/v1/` key Docker uses for Docker Hub, and a helper that
+reports an OAuth refresh token as the `<token>` username keeps its identity-token
+semantics. A `skopeo login` found in skopeo's own auth files is accepted without
+a docker login. Setting `REGISTRY_AUTH_FILE` is the operator override: the tool
+then contributes no credentials of its own. The generated credential file is
+created with `0600` permissions and passed only to the skopeo commands, so the
+shell's `DOCKER_CONFIG` is left untouched.
 
 If publication partially fails, inspect the existing immutable version tags before
 retrying. The tool refuses to overwrite them. Never rebuild an image for stable.
