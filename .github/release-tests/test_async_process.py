@@ -7,6 +7,7 @@
 
 import asyncio
 import contextvars
+import errno
 import gc
 import os
 from pathlib import Path
@@ -20,6 +21,21 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import async_process
+
+
+def release_runner_supported() -> bool:
+    """Whether the supervised release runner may start on this host."""
+    try:
+        async_process._require_supported_runtime()
+    except NotImplementedError:
+        return False
+    return True
+
+
+RELEASE_PROCESS_RUNNER = unittest.skipUnless(
+    release_runner_supported(),
+    "release process runner requires Linux Python 3.12+ or macOS Python 3.13+ with waitid(WNOWAIT)",
+)
 
 
 async def cancel_test_task(task, timeout=5):
@@ -55,6 +71,7 @@ def descendant_pipe_fixture(directory: str, after_start: str) -> tuple[Path, Pat
     return started, pid_file, survived, parent
 
 
+@RELEASE_PROCESS_RUNNER
 class AsyncProcessTests(unittest.TestCase):
     def assert_process_stopped(self, pid_file: Path, timeout: float = 3.0) -> None:
         pid = int(pid_file.read_text())
@@ -393,6 +410,161 @@ class AsyncProcessTests(unittest.TestCase):
             )
         self.assertIs(raised.exception, cleanup_error)
         self.assertIs(raised.exception.__cause__, launch_error)
+        self.assertTrue(all(stream.closed for stream in (
+            process.stdin, process.stdout, process.stderr,
+        )))
+
+    def test_config_writer_times_out_when_caller_deadline_is_expired(self):
+        read_fd, write_fd = os.pipe()
+        try:
+            with patch.object(async_process.time, "monotonic", return_value=10.0):
+                with self.assertRaises(async_process.ProcessTimeout) as raised:
+                    async_process._write_supervisor_config(
+                        write_fd, (sys.executable, "-c", "pass"), {}, "/",
+                        deadline=9.0, timeout=0.25,
+                    )
+            self.assertEqual(raised.exception.timeout, 0.25)
+        finally:
+            os.close(read_fd)
+            os.close(write_fd)
+
+    def test_config_writer_treats_stalled_handshake_wait_as_caller_timeout(self):
+        class WaitingSelector:
+            def __init__(self):
+                self.registered = None
+                self.timeout = None
+                self.closed = False
+
+            def register(self, fileobj, events):
+                self.registered = (fileobj, events)
+
+            def select(self, timeout):
+                self.timeout = timeout
+                return []
+
+            def close(self):
+                self.closed = True
+
+        selector = WaitingSelector()
+        read_fd, write_fd = os.pipe()
+        try:
+            with (
+                patch.object(async_process.selectors, "DefaultSelector", return_value=selector),
+                patch.object(async_process.time, "monotonic", return_value=10.0),
+                self.assertRaises(async_process.ProcessTimeout) as raised,
+            ):
+                async_process._write_supervisor_config(
+                    write_fd, (sys.executable, "-c", "pass"), {}, "/",
+                    deadline=11.0, timeout=0.25,
+                )
+            self.assertEqual(selector.registered, (write_fd, async_process.selectors.EVENT_WRITE))
+            self.assertEqual(selector.timeout, 1.0)
+            self.assertTrue(selector.closed)
+            self.assertEqual(raised.exception.timeout, 0.25)
+        finally:
+            os.close(read_fd)
+            os.close(write_fd)
+
+    def test_config_writer_keeps_handshake_cap_when_caller_deadline_is_later(self):
+        class WaitingSelector:
+            def register(self, _fileobj, _events):
+                pass
+
+            def select(self, timeout):
+                self.timeout = timeout
+                return []
+
+            def close(self):
+                pass
+
+        selector = WaitingSelector()
+        read_fd, write_fd = os.pipe()
+        try:
+            with (
+                patch.object(async_process.selectors, "DefaultSelector", return_value=selector),
+                patch.object(async_process.time, "monotonic", return_value=10.0),
+                self.assertRaises(async_process.ProcessCleanupError),
+            ):
+                async_process._write_supervisor_config(
+                    write_fd, (sys.executable, "-c", "pass"), {}, "/",
+                    deadline=20.0, timeout=10.0,
+                )
+            self.assertEqual(selector.timeout, async_process.CLEANUP_TIMEOUT_SECONDS)
+        finally:
+            os.close(read_fd)
+            os.close(write_fd)
+
+    def test_expired_launch_handshake_preserves_timeout_after_confirmed_cleanup(self):
+        class Stream:
+            closed = False
+
+            def close(self):
+                self.closed = True
+
+        class FakeProcess:
+            def __init__(self):
+                self.stdin = Stream()
+                self.stdout = Stream()
+                self.stderr = Stream()
+
+        process = FakeProcess()
+        timeout = 0.25
+        observed = {}
+
+        def expire_during_handshake(*_args, **kwargs):
+            observed.update(kwargs)
+            raise async_process.ProcessTimeout(timeout, b"", b"")
+
+        with (
+            patch.object(async_process.subprocess, "Popen", return_value=process),
+            patch.object(async_process, "_write_supervisor_config", side_effect=expire_during_handshake),
+            patch.object(async_process, "_reap_owned_process_after_error") as reap,
+            self.assertRaises(async_process.ProcessTimeout) as raised,
+        ):
+            async_process._launch_supervised_process(
+                (sys.executable, "-c", "pass"), env=None, cwd=None,
+                input_enabled=False, timeout=timeout,
+            )
+
+        self.assertEqual(observed["timeout"], timeout)
+        self.assertIsInstance(observed["deadline"], float)
+        self.assertEqual(raised.exception.timeout, timeout)
+        reap.assert_called_once_with(process, control_fd=-1)
+        self.assertTrue(all(stream.closed for stream in (
+            process.stdin, process.stdout, process.stderr,
+        )))
+
+    def test_expired_launch_handshake_cleanup_failure_remains_fatal(self):
+        class Stream:
+            closed = False
+
+            def close(self):
+                self.closed = True
+
+        class FakeProcess:
+            def __init__(self):
+                self.stdin = Stream()
+                self.stdout = Stream()
+                self.stderr = Stream()
+
+        process = FakeProcess()
+        timeout_error = async_process.ProcessTimeout(0.25, b"", b"")
+        cleanup_error = async_process.ProcessCleanupError("wrapper could not be reaped")
+        with (
+            patch.object(async_process.subprocess, "Popen", return_value=process),
+            patch.object(async_process, "_write_supervisor_config", side_effect=timeout_error),
+            patch.object(
+                async_process, "_reap_owned_process_after_error", side_effect=cleanup_error,
+            ),
+            self.assertRaises(async_process.ProcessCleanupError) as raised,
+        ):
+            async_process._launch_supervised_process(
+                (sys.executable, "-c", "pass"), env=None, cwd=None,
+                input_enabled=False, timeout=0.25,
+            )
+
+        self.assertIs(raised.exception, cleanup_error)
+        self.assertIs(raised.exception.__cause__, timeout_error)
         self.assertTrue(all(stream.closed for stream in (
             process.stdin, process.stdout, process.stderr,
         )))
@@ -775,6 +947,52 @@ class AsyncProcessTests(unittest.TestCase):
         self.assertTrue(sleeps, "empty selector loop spun without sleeping")
 
 
+class GroupSignalClearingTests(unittest.TestCase):
+    """A denied group signal must clear only when the group holds no live member.
+
+    Darwin reports EPERM for a group whose only remaining member is the leader we
+    still hold unreaped, while Linux reports success or ESRCH in that state.
+    """
+
+    class FakeProcess:
+        pid = 4242
+
+        def __init__(self):
+            self.direct_kills = 0
+
+        def kill(self):
+            self.direct_kills += 1
+
+    def settle(self, *, leader_exited, members):
+        process = self.FakeProcess()
+        with patch.object(async_process, "_process_has_exited", return_value=leader_exited), \
+                patch.object(async_process, "_live_group_members", return_value=members), \
+                patch.object(async_process.os, "killpg",
+                             side_effect=PermissionError(errno.EPERM, "denied")) as killpg:
+            error = async_process._kill_owned_process(process)
+        killpg.assert_called_once_with(process.pid, signal.SIGKILL)
+        return error, process
+
+    def test_denied_group_signal_with_only_the_exited_leader_is_complete(self):
+        error, process = self.settle(leader_exited=True, members=set())
+        self.assertIsNone(error)
+        self.assertEqual(process.direct_kills, 0)
+
+    def test_denied_group_signal_with_a_live_member_fails_closed(self):
+        error, _process = self.settle(leader_exited=True, members={4343})
+        self.assertIsInstance(error, PermissionError)
+
+    def test_denied_group_signal_without_a_group_listing_fails_closed(self):
+        error, _process = self.settle(leader_exited=True, members=None)
+        self.assertIsInstance(error, PermissionError)
+
+    def test_denied_group_signal_with_a_live_leader_fails_closed(self):
+        error, process = self.settle(leader_exited=False, members=set())
+        self.assertIsInstance(error, PermissionError)
+        self.assertEqual(process.direct_kills, 1)
+
+
+@RELEASE_PROCESS_RUNNER
 @unittest.skipUnless(os.name == "posix", "process-group cleanup is POSIX-specific")
 class AsyncCancellationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -1098,6 +1316,7 @@ class AsyncCancellationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(process.killed)
 
 
+@RELEASE_PROCESS_RUNNER
 class AsyncRunnerShutdownTests(unittest.TestCase):
     def test_asyncio_run_shutdown_waits_for_executor_before_caller_finalizes(self):
         worker_started = threading.Event()

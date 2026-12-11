@@ -33,6 +33,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import prepare_version
 import release_state as state
+import release_push_scope
 import release_versioned as lifecycle
 import test_release_control as legacy_tests
 import version_plan as versions
@@ -809,16 +810,13 @@ class LifecycleTests(unittest.TestCase):  # pylint: disable=too-many-public-meth
                            "started_at": "2026-09-12T02:01:30Z", "completed_at": "2026-09-12T02:02:30Z",
                        }])
 
-    def test_partial_rerun_rejects_prior_attempt_package_before_publication(self):
+    def test_partial_rerun_publishes_the_prior_attempt_package(self):
         lifecycle.prepare(self.args)
         self.build_current()
         self.fresh_attempt()
-        ledger = copy.deepcopy(self.gh.ledger)
-        with self.assertRaisesRegex(ValueError, "different package producer attempt"):
-            lifecycle.publish_versioned(self.args)
-        self.assertEqual(self.gh.writes, [])
-        self.assertEqual(self.gh.ledger, ledger)
-        self.assertFalse(rc.EVIDENCE.exists())
+        result = lifecycle.publish_versioned(self.args)
+        self.assertEqual(result["status"], "published")
+        self.assertEqual(json.loads(rc.EVIDENCE.read_bytes())["run_attempt"], 2)
 
     def test_complete_current_attempt_packages_publish_normally(self):
         """A full retry rebuilds packages without allocating another version."""
@@ -896,7 +894,7 @@ class LifecycleTests(unittest.TestCase):  # pylint: disable=too-many-public-meth
         self.assertEqual(self.gh.ledger, ledger)
         self.assertFalse(rc.EVIDENCE.exists())
 
-    def test_mixed_attempt_receipts_fail_before_publication(self):
+    def test_mixed_attempts_of_the_same_run_publish(self):
         self.require_build_receipts(["release-inputs-linux.json", "release-inputs-windows.json"])
         lifecycle.prepare(self.args)
         self.build_current()
@@ -911,15 +909,11 @@ class LifecycleTests(unittest.TestCase):  # pylint: disable=too-many-public-meth
         (attempt_two / "release-inputs-windows.json").write_bytes(
             previous_assets["release-inputs-windows.json"]
         )
-        writes = copy.deepcopy(self.gh.writes)
-        ledger = copy.deepcopy(self.gh.ledger)
-        allocations = copy.deepcopy(self.gh.ledger_writes)
-        with self.assertRaisesRegex(ValueError, "different package producer attempt"):
-            lifecycle.publish_versioned(self.args)
-        self.assertEqual(self.gh.writes, writes)
-        self.assertEqual(self.gh.ledger, ledger)
-        self.assertEqual(self.gh.ledger_writes, allocations)
-        self.assertFalse(rc.EVIDENCE.exists())
+        # Both packages still belong to this run and source revision, so a
+        # failed-only rerun publishes the rebuilt and the retained one together.
+        result = lifecycle.publish_versioned(self.args)
+        self.assertEqual(result["status"], "published")
+        self.assertEqual(json.loads(rc.EVIDENCE.read_bytes())["run_attempt"], 2)
 
 
     def test_complete_declared_attempt_two_rebuild_publishes(self):
@@ -954,9 +948,9 @@ class LifecycleTests(unittest.TestCase):  # pylint: disable=too-many-public-meth
         self.assertEqual(self.gh.ledger, ledger)
         self.assertFalse(rc.EVIDENCE.exists())
 
-    def test_complete_receipt_names_do_not_authorize_a_previous_attempt(self):
+    def test_complete_receipt_names_publish_the_previous_attempt_package(self):
         self.require_build_receipts(["release-inputs-linux.json"])
-        self.test_partial_rerun_rejects_prior_attempt_package_before_publication()
+        self.test_partial_rerun_publishes_the_prior_attempt_package()
 
     def test_validation_receipt_cannot_satisfy_required_build_inventory(self):
         policy = {"versioning": {"required_build_receipts": ["release-inputs-linux.json"]}}
@@ -1223,6 +1217,134 @@ class LifecycleTests(unittest.TestCase):  # pylint: disable=too-many-public-meth
                 self.gh, info, self.gh.runs[200], snapshot, "1.2.3"
             )
         self.assertEqual(result, "")
+
+    def test_automatic_beta_rechecks_source_after_final_tag_read(self):
+        """A branch advance after the tag read must leave the uploaded release a draft."""
+        plan = self.automatic_build()
+        api = self.gh.api
+        events = []
+        source_path = "git/ref/heads/main"
+        tag_path = f"git/ref/tags/{plan['tag']}"
+        source_reads = 0
+
+        def advance_after_final_tag(path, method="GET", body=None):
+            nonlocal source_reads
+            result = api(path, method, body)
+            if path == source_path:
+                source_reads += 1
+                events.append("source")
+            elif path == tag_path:
+                events.append("tag")
+                if source_reads >= 2:
+                    # Move after the final tag response but before the last
+                    # source-ref read that gates the public PATCH.
+                    self.gh.default_head = "b" * 40
+            elif path == "":
+                events.append("repository")
+            elif path == "actions/runs/99/attempts/1":
+                events.append("attempt")
+            return result
+
+        with (
+            patch.object(self.gh, "api", side_effect=advance_after_final_tag),
+            self.assertRaisesRegex(
+                rc.ReleaseError, "Automatic publication default source changed"
+            ),
+        ):
+            lifecycle.publish_versioned(self.args)
+
+        self.assertEqual(events[-4:], ["tag", "attempt", "repository", "source"])
+        self.assertEqual(self.gh.default_head, "b" * 40)
+        draft = next(
+            release for release in self.gh.releases.values()
+            if release["tag_name"] == plan["tag"]
+        )
+        self.assertTrue(draft["draft"])
+        self.assertTrue(self.gh.assets[draft["id"]])
+        self.assertFalse(any(method == "PATCH" for _, method, _ in self.gh.writes))
+
+    def test_automatic_beta_rechecks_default_branch_after_final_tag_read(self):
+        """A default-branch rename at the final boundary must block publication."""
+        plan = self.automatic_build()
+        api = self.gh.api
+        events = []
+        source_reads = 0
+        tag_path = f"git/ref/tags/{plan['tag']}"
+
+        def rename_after_final_tag(path, method="GET", body=None):
+            nonlocal source_reads
+            result = api(path, method, body)
+            if path == "git/ref/heads/main":
+                source_reads += 1
+                events.append("source")
+            elif path == tag_path:
+                events.append("tag")
+                if source_reads >= 2:
+                    self.gh.info["default_branch"] = "replacement"
+            elif path == "actions/runs/99/attempts/1":
+                events.append("attempt")
+            elif path == "":
+                events.append("repository")
+            return result
+
+        with (
+            patch.object(self.gh, "api", side_effect=rename_after_final_tag),
+            self.assertRaisesRegex(
+                rc.ReleaseError, "Automatic publication default branch changed"
+            ),
+        ):
+            lifecycle.publish_versioned(self.args)
+
+        self.assertEqual(events[-3:], ["tag", "attempt", "repository"])
+        draft = next(
+            release for release in self.gh.releases.values()
+            if release["tag_name"] == plan["tag"]
+        )
+        self.assertEqual(self.gh.info["default_branch"], "replacement")
+        self.assertTrue(draft["draft"])
+        self.assertTrue(self.gh.assets[draft["id"]])
+        self.assertFalse(any(method == "PATCH" for _, method, _ in self.gh.writes))
+
+    def test_scheduled_reuse_propagates_unconfirmed_process_cleanup(self):
+        """An unconfirmed child process must abort reuse rather than look unavailable."""
+        self.qualify_schedule_fixture()
+        self.build_schedule()
+        info = rc.repository_info(self.gh)
+        snapshot = rc.source_policy_snapshot(self.gh, SHA)
+        cleanup_error = rc.ProcessCleanupError("child cleanup was not confirmed")
+
+        with patch.object(
+            lifecycle, "verify_scheduled_reuse", side_effect=cleanup_error,
+        ):
+            with self.assertRaises(rc.ProcessCleanupError) as raised:
+                lifecycle.scheduled_reuse(
+                    self.gh, info, self.gh.runs[200], snapshot, "1.2.3"
+                )
+
+        self.assertIs(raised.exception, cleanup_error)
+
+    def test_automatic_test_push_propagates_unconfirmed_process_cleanup(self):
+        """Cleanup uncertainty is fatal even though ordinary proof gaps allow delivery."""
+        selected_policy = copy.deepcopy(self.policy)
+        selected_policy["change_scope"] = {
+            "automatic_release_test_paths": ["tests/release_fixture.py"]
+        }
+        snapshot = {"data": selected_policy}
+        info = {"default_branch": "main"}
+        run = {"head_sha": SHA}
+        cleanup_error = rc.ProcessCleanupError("child cleanup was not confirmed")
+        admission = {"test_only": True, "after": SHA, "before": "b" * 40}
+
+        with (
+            patch.dict(os.environ, {"GITHUB_EVENT_NAME": "push"}),
+            patch.object(release_push_scope, "current_push", return_value=admission),
+            patch.object(lifecycle, "scheduled_reuse", side_effect=cleanup_error),
+            self.assertRaises(rc.ProcessCleanupError) as raised,
+        ):
+            lifecycle.automatic_test_push(self.gh, info, run, snapshot, "1.2.3")
+
+        self.assertIs(raised.exception, cleanup_error)
+        self.assertFalse((self.root / ".release-push-admission.json").exists())
 
     def test_failed_current_gate_cannot_reuse_previous_rc(self):
         self.qualify_schedule_fixture()
@@ -1667,6 +1789,156 @@ class LifecycleTests(unittest.TestCase):  # pylint: disable=too-many-public-meth
                 "head_sha": self.gh.default_head,
             }
         ]
+
+    def start_automatic_prepare(self):
+        self.gh.runs[99]["event"] = "push"
+        os.environ["GITHUB_EVENT_NAME"] = "push"
+
+    def reset_prepare_state(self):
+        self.gh.default_head = SHA
+        self.gh.successors = []
+        self.gh.branch = False
+        self.gh.ledger = None
+        self.gh.ledger_sha = None
+        self.gh.ledger_writes = []
+        self.gh.writes = []
+        lifecycle.PLAN.unlink(missing_ok=True)
+        (self.root / "version").write_text("1.2.3\n")
+
+    def test_proven_queued_replacement_skips_before_reservation(self):
+        self.start_automatic_prepare()
+        self.advance_default()
+        self.gh.successors[0]["status"] = "queued"
+        refs = copy.deepcopy(self.gh.refs)
+        releases = copy.deepcopy(self.gh.releases)
+        with (
+            patch.object(
+                lifecycle.rc, "superseded_candidate",
+                wraps=lifecycle.rc.superseded_candidate,
+            ) as detector,
+            patch.object(
+                lifecycle, "reserve_plan",
+                side_effect=AssertionError("superseded run reserved a plan"),
+            ) as reserve,
+            patch.object(
+                lifecycle.rc, "ensure_absent",
+                side_effect=AssertionError("superseded run checked tags"),
+            ) as absent,
+        ):
+            result = lifecycle.prepare(self.args)
+        detector.assert_called_once()
+        self.assertEqual(detector.call_args.args[-1], "beta")
+        reserve.assert_not_called()
+        absent.assert_not_called()
+        self.assertEqual(
+            result,
+            {
+                "status": "superseded",
+                "source_sha": SHA,
+                "superseded_by": "b" * 40,
+                "successor_run_id": "100",
+                "successor_run_url": f"https://github.com/{REPO}/actions/runs/100",
+                "channel": "beta",
+                "version": "",
+                "build": "false",
+                "plan_artifact": "",
+            },
+        )
+        self.assertFalse(lifecycle.PLAN.exists())
+        self.assertEqual(self.gh.ledger_writes, [])
+        self.assertEqual(self.gh.writes, [])
+        self.assertEqual(self.gh.refs, refs)
+        self.assertEqual(self.gh.releases, releases)
+        self.assertFalse(rc.EVIDENCE.exists())
+
+    def test_unproven_replacement_continues_full_prepare(self):
+        self.start_automatic_prepare()
+        self.advance_default()
+        self.gh.successors = []
+        with patch.object(
+            lifecycle, "reserve_plan", wraps=lifecycle.reserve_plan
+        ) as reserve:
+            result = lifecycle.prepare(self.args)
+        reserve.assert_called_once()
+        self.assertEqual(result["channel"], "beta")
+        self.assertEqual(result["build"], "true")
+        self.assertTrue(lifecycle.PLAN.exists())
+        self.assertEqual(len(self.gh.ledger_writes), 1)
+        self.assertEqual(self.gh.writes, [])
+        self.assertFalse(rc.EVIDENCE.exists())
+
+    def test_ambiguous_replacement_continues_full_prepare(self):
+        self.start_automatic_prepare()
+        self.advance_default()
+        self.gh.successors.append(copy.deepcopy(self.gh.successors[0]))
+        with patch.object(
+            lifecycle, "reserve_plan", wraps=lifecycle.reserve_plan
+        ) as reserve:
+            result = lifecycle.prepare(self.args)
+        reserve.assert_called_once()
+        self.assertEqual(result["build"], "true")
+        self.assertEqual(len(self.gh.ledger_writes), 1)
+
+    def test_detector_failures_never_become_an_early_skip(self):
+        self.start_automatic_prepare()
+        for error in (
+            rc.GitHubError("POST git/ref/heads/main: HTTP 500"),
+            ValueError("malformed response"),
+            KeyError("total_count"),
+            TypeError("unexpected response type"),
+            OSError("network unavailable"),
+        ):
+            with self.subTest(error=error):
+                self.reset_prepare_state()
+                with (
+                    patch.object(
+                        lifecycle.rc, "superseded_candidate", side_effect=error
+                    ) as detector,
+                    patch.object(
+                        lifecycle, "reserve_plan", wraps=lifecycle.reserve_plan
+                    ) as reserve,
+                ):
+                    result = lifecycle.prepare(self.args)
+                detector.assert_called_once()
+                reserve.assert_called_once()
+                self.assertEqual(result["build"], "true")
+                self.assertEqual(len(self.gh.ledger_writes), 1)
+                self.assertFalse(rc.EVIDENCE.exists())
+
+    def test_manual_and_non_push_channels_have_no_early_recheck(self):
+        for channel, event in (("beta", "workflow_dispatch"), ("rc", "workflow_dispatch"),
+                               ("nightly", "schedule")):
+            with self.subTest(channel=channel, event=event):
+                self.start_run(channel, 99)
+                self.gh.runs[99]["event"] = event
+                os.environ["GITHUB_EVENT_NAME"] = event
+                self.advance_default()
+                self.reset_prepare_state()
+                self.advance_default()
+                with (
+                    patch.object(
+                        lifecycle.rc, "superseded_candidate",
+                        side_effect=AssertionError("early detector call"),
+                    ) as detector,
+                    patch.object(
+                        lifecycle, "reserve_plan", wraps=lifecycle.reserve_plan
+                    ) as reserve,
+                ):
+                    result = lifecycle.prepare(self.args)
+                detector.assert_not_called()
+                reserve.assert_called_once()
+                self.assertEqual(result["channel"], channel)
+                self.assertEqual(result["build"], "true")
+
+    def test_publisher_keeps_both_superseded_rechecks(self):
+        self.automatic_build()
+        with patch.object(
+            lifecycle.rc, "superseded_candidate",
+            wraps=lifecycle.rc.superseded_candidate,
+        ) as detector:
+            result = lifecycle.publish_versioned(self.args)
+        self.assertEqual(result["status"], "published")
+        self.assertEqual(detector.call_count, 2)
 
     def test_automatic_current_head_publishes_exact_built_bytes(self):
         plan = self.automatic_build()
@@ -2976,8 +3248,9 @@ class CompactConsumerTests(unittest.TestCase):
         for field, value in (("manifest_sha256", "0" * 64), ("run_attempt", 2), ("run_id", 200)):
             compact = copy.deepcopy(self.compact)
             compact["rc_evidence"][field] = value
+            raw = rc.json_bytes(compact)
             with self.subTest(field=field), self.assertRaises((ValueError, rc.ReleaseError)):
-                lifecycle.read_verified_distribution(self.gh, compact["tag"], rc.json_bytes(compact))
+                lifecycle.read_verified_distribution(self.gh, compact["tag"], raw)
 
     def test_late_rc_rerun_or_stable_mutation_cannot_qualify(self):
         original = copy.deepcopy(self.gh)

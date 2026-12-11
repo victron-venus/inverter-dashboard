@@ -114,8 +114,12 @@ Example manifest:
 manifests must select an explicit installed compiler, such as `clang-18`, and
 build host-only targets with libFuzzer and address/undefined sanitizers. `setup` contains
 reviewed argument arrays for dependency installation and compilation, never shell
-fragments. Pin dependencies; for Python use a dedicated `.fuzz-venv` and a
-hash-locked requirements file. Rust targets should build with pinned cargo-fuzz
+fragments. Every argument must be a single literal token: whitespace, control
+characters, `;`, `&`, `|`, `<`, `>`, backtick, backslash and `#` are rejected before
+launch, so quote nothing and inline no shell program. Quotes, braces, `$` and the
+regex characters anchored Go selectors need (`-run=^$`, `-fuzz=^FuzzParse$`) stay
+literal and are passed through unchanged. Pin dependencies; for Python use a
+dedicated `.fuzz-venv` and a hash-locked requirements file. Rust targets should build with pinned cargo-fuzz
 and `nightly-2026-10-12`, then execute the compiled libFuzzer binary directly.
 
 JVM targets use Temurin JDK 17 and the `libfuzzer` engine with the official
@@ -214,11 +218,8 @@ Both the generated caller and reusable workflow check public repository metadata
 `workflow_dispatch`, `channel=rc` and the repository default branch before
 allocating a fuzz runner. The Python runner repeats the event checks and binds
 the checkout to the run's source SHA. A missing/unknown visibility fails closed.
-The reusable workflow defaults to a standard Ubuntu hosted runner. On an eligible
-default-branch dispatch, `CI_RUNNER_MODE=self-hosted` or `k3s` selects
-`CI_RUNNER_LABELS` instead. That configured runner must provide the required Linux
-isolation and toolchain; it is not necessarily ephemeral. Repository permission
-remains read-only, with no inherited secrets or persisted checkout credentials.
+The workflow uses an ephemeral standard Ubuntu hosted runner, read-only repository
+permission, no inherited secrets and no persisted checkout credentials.
 
 Dependency builds may access the network. Each target executes with the runner's
 unprivileged UID/GID in a new Linux network namespace, with no access to a real

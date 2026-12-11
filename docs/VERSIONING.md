@@ -90,10 +90,42 @@ trigger.
 
 Keep this branch separate from ordinary development-branch cleanup. It is
 expected to appear behind the default branch: the inherited source tree is not
-an unfinished implementation. Do not open a pull request to merge it, update it
-from `main`, rebase it, or delete it after a release. The release workflow reads
-and writes the ledger on this exact branch; copying its file into `main` does
-not replace that state. Exclude it from stale-branch deletion automation.
+an unfinished implementation. Do not open a pull request to merge it, rebase it,
+or delete it after a release. The release workflow reads and writes the ledger on
+this exact branch; copying its file into `main` does not replace that state.
+Exclude it from stale-branch deletion automation.
+
+### Refreshing the inherited tree
+
+Nothing regenerates the files this branch inherited at its first allocation, so
+its workflows drift away from the generator. A strict configuration reader that
+validates every branch push — `run.cloud / config`, for example — then rejects
+the branch with `unexpected indent`, `unexpected sequence item in mapping` or
+`expected key`, even though the default branch is clean. The failure says
+nothing about the ledger, and no release is blocked by it.
+
+Repair the branch by publishing the default branch's tree on it while keeping
+`release-version-state.json` byte for byte:
+
+```bash
+git fetch origin main release-version-state
+git checkout -B release-version-state origin/release-version-state
+git merge --no-ff origin/main
+# Unrelated history instead of a merge?
+#   git checkout --detach origin/main
+#   git show origin/release-version-state:release-version-state.json > release-version-state.json
+#   git add release-version-state.json && git write-tree
+#   git commit-tree <tree> -p origin/release-version-state -F message.txt
+#   git update-ref refs/heads/release-version-state <commit>
+git push origin release-version-state
+```
+
+Two invariants make this safe: the allocator reads and writes only the ledger
+file, so the rest of the tree carries no state, and the ledger must hash the same
+before and after. Never resolve a conflict by choosing a side of
+`release-version-state.json`; stop instead, because a rewritten ledger can
+reissue a consumed build number. Publishing the merge commit is not a release or
+deployment trigger.
 
 When `release_notes` selects `CHANGELOG.md`, preparation validates the exact
 source commit's base-version section before reserving a plan or starting builds.
@@ -252,7 +284,9 @@ publication API call, including promotion of an older RC.
 Each Actions package receipt records its producer repository, workflow run ID,
 run attempt and exact source SHA. The live publisher compares these fields with
 its independently verified GitHub run before it signs or publishes packages.
-Missing identity and earlier-attempt packages fail closed even when their version
+A receipt from any attempt at or before the current one of that same run is
+accepted, because a failed-only rerun re-executes only the failed jobs. Missing
+identity, another run and a later attempt fail closed even when their version
 plan and payload hashes match. Offline local packaging remains available, but an
 offline receipt cannot qualify a live Actions publication.
 
@@ -268,10 +302,15 @@ attempt, source and payload digest against the expected execution. A nonempty
 artifact ID alone is not proof. Name-based downloads must use one explicit
 selector; unknown run or repository overrides require the verified ID path.
 
+The publisher collects each downloaded artifact from its newest attempt of the
+same run, so a failed-only retry completes the current attempt with earlier
+uploads and recorded successful jobs instead of failing on their absence. The
+run ID, source SHA, version plan and successful job records are still verified;
+a later attempt of the same run never supplies bytes to an earlier one.
+
 Before publication starts, use **Re-run all jobs** only if the allocator and
-release policy permit reuse of that run's reservation. Recreate every required
-input in the same attempt; failed-only or individual retries can leave inputs
-missing, and older artifacts must not fill those gaps.
+release policy permit reuse of that run's reservation and every input must be
+rebuilt. A missing or expired upload needs the full rerun or a new run.
 
 For a fresh candidate or final build, once publication has started
 (`begin_publication`), or its external publication result is partial or uncertain,
