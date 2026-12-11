@@ -104,43 +104,21 @@ jobs:
           uv run --no-sync --no-build python -m pytest tests/test_darwin_certificate.py -v
   ci:
     name: CI
-    runs-on: ${{ fromJSON((vars.CI_RUNNER_MODE == 'self-hosted' || vars.CI_RUNNER_MODE == 'k3s') && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && (vars.CI_RUNNER_LABELS || '[]') || '["ubuntu-latest"]') }}
-    timeout-minutes: 20
-    steps:
-      - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
-        with:
-          egress-policy: audit
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.12'
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: 0.13.4
-      - name: Verify published frontend import contracts
-        run: python3 -m unittest discover -s scripts -p 'test_*vue*.py'
-      - name: Run locked local validation
-        run: bash scripts/ci.sh
-      - name: Upload coverage
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: dashboard-python-coverage
-          path: coverage.xml
-          if-no-files-found: ignore
-
-      - name: 'Export coverage: python'
-        id: export_coverage_python
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        with:
-          name: coverage-python-${{ github.run_attempt }}
-          path: coverage.xml
-          if-no-files-found: error
-          retention-days: 7
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/runner-ladder.yml@ec5489d4441ab8da4d96a3b629aa9bb19b3cb3ee
+    permissions:
+      contents: read
+      actions: write
+    with:
+      gate-name: CI
+      python-version: "3.12"
+      uv-version: "0.13.4"
+      suite-command: |
+        python3 -m unittest discover -s scripts -p 'test_*vue*.py'
+        bash scripts/ci.sh
+      suite-timeout-minutes: 20
+      artifact-name: dashboard-python-coverage
+      artifact-path: coverage.xml
+      artifact-if-no-files-found: ignore
   integration:
     name: Integration Tests
     runs-on: ${{ fromJSON((vars.CI_RUNNER_MODE == 'self-hosted' || vars.CI_RUNNER_MODE == 'k3s') && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && (vars.CI_RUNNER_LABELS || '[]') || '["ubuntu-latest"]') }}
