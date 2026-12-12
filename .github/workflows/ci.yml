@@ -109,6 +109,12 @@ jobs:
       contents: read
     with:
       run-tests: true
+      use-uv-lock: true
+      # Same floor scripts/ci.sh enforces; the job measures the whole tree.
+      coverage-threshold: 68
+      # This repository has no mypy configuration or dependency, and the job
+      # never reached the step before the locked install was requested.
+      run-type-check: false
       coverage-artifact-name: coverage-python
   ci:
     name: CI

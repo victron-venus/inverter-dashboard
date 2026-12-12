@@ -33,6 +33,13 @@ test = [
     "pytest-asyncio>=0.24",
     "trustme>=1.2",
 ]
+# The reusable Python CI job installs the locked extras and then runs the
+# lint, format and coverage steps inside that environment, so the tools it
+# calls have to be part of the lock instead of ad-hoc `--with` installs.
+dev = [
+    "pytest-cov==7.1.0",
+    "ruff==0.17.6",
+]
 
 [dependency-groups]
 packaging = ["pyinstaller==6.22.3", "setuptools>=84.1.0"]
