@@ -62,7 +62,7 @@ jobs:
         run: node --test scripts/browser-scenarios-contract.test.cjs scripts/pwa_acceptance.test.cjs scripts/packaged_browser_contract.test.cjs
   browser-compatibility:
     name: Embedded frontend browser acceptance
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/typescript-ci.yml@28ff8fea84401c9b85446eafa3332af1b6d4f7db # main
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/typescript-ci.yml@edba69c6d76e8b5b6fd74f495d30651faf58e83a # main
     permissions:
       contents: read
     with:
@@ -102,9 +102,17 @@ jobs:
           "$DARWIN_CERTIFICATE_OPENSSL" version
           uv run --no-sync --no-build python -c 'import importlib.util, platform; assert platform.system() == "Darwin" and platform.machine() == "x86_64"; assert importlib.util.find_spec("cryptography") is None'
           uv run --no-sync --no-build python -m pytest tests/test_darwin_certificate.py -v
+  coverage:
+    name: Python coverage
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/python-ci.yml@edba69c6d76e8b5b6fd74f495d30651faf58e83a  # main
+    permissions:
+      contents: read
+    with:
+      run-tests: true
+      coverage-artifact-name: coverage-python
   ci:
     name: CI
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/runner-ladder.yml@2b680c5f7d42780049ee38af90c0e955b6fe0f45
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/runner-ladder.yml@edba69c6d76e8b5b6fd74f495d30651faf58e83a
     permissions:
       contents: read
       actions: write
