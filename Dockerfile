@@ -14,7 +14,7 @@ FROM python@sha256:05b2b8b732ecd268fee8727a369f936f022d1321b59befd13c30ede22769d
 WORKDIR /app
 
 # Install uv for fast, reproducible dependency resolution
-COPY --from=ghcr.io/astral-sh/uv@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af /uv /usr/local/bin/uv
+COPY --from=ghcr.io/astral-sh/uv@sha256:9e1afff0fa28872489c48436636abdb8b81f1a7cb4ad2052e73cb28b834f0027 /uv /usr/local/bin/uv
 
 # Install build dependencies only (removed at runtime). Required because not
 # all dependencies ship prebuilt cp314 musllinux wheels, so some must be
