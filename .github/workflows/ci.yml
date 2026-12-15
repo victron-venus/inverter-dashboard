@@ -104,7 +104,7 @@ jobs:
           uv run --no-sync --no-build python -m pytest tests/test_darwin_certificate.py -v
   coverage:
     name: Python coverage
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/python-ci.yml@2cdf603f9933740252f038af4218c2a2547aa6a3  # main
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/python-ci.yml@dcfc971aac7b26c7904ca7c0fa8f031eb6f3a1bd  # main
     permissions:
       contents: read
     with:
