@@ -61,7 +61,7 @@
         "value": "package"
       }
     ],
-    "toolkit_revision": "ac435cf0038e3f886abe660ec34c8d769ce0d505",
+    "toolkit_revision": "8b4c4f833d000c53f00ab426e598672c2fab339a",
     "required_build_receipts": [
       "release-inputs-container.json",
       "release-inputs-linux-x86_64.json",
@@ -73,7 +73,7 @@
   },
   "single_entry_ci": true,
   "coverage": {
-    "toolkit_ref": "1d077a8e45b7003c4476d17c8ed23e14d761e6c2",
+    "toolkit_ref": "8b4c4f833d000c53f00ab426e598672c2fab339a",
     "reports": [
       {
         "name": "python",
@@ -86,9 +86,9 @@
     ]
   },
   "release_notes": "CHANGELOG.md",
-  "toolkit_revision": "ac435cf0038e3f886abe660ec34c8d769ce0d505",
+  "toolkit_revision": "8b4c4f833d000c53f00ab426e598672c2fab339a",
   "fuzzing": {
-    "toolkit_ref": "1d077a8e45b7003c4476d17c8ed23e14d761e6c2"
+    "toolkit_ref": "8b4c4f833d000c53f00ab426e598672c2fab339a"
   },
   "change_scope": {
     "documentation_paths": [
