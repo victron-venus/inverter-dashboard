@@ -310,47 +310,71 @@ test('WebKit legacy report normalization stays bound to the enforced policy and 
 })
 
 
-test('admin trust and certificate removal are bounded and attempted independently', () => {
-  const { removeFixtureTrust } = require('./native_acceptance_smoke.cjs')
+const FIXTURE_HASH = 'A'.repeat(64)
+const HANG = Object.freeze({ code: 'ETIMEDOUT', status: null, signal: 'SIGTERM' })
+
+function trustFixture({ trust = null, deletion = null, listing = [] } = {}) {
   const calls = []
-  const invoke = (program, args, options) => { calls.push({ program, args, options }) }
-  assert.deepEqual(removeFixtureTrust('/fixture/cert.pem', 'A'.repeat(64), invoke), [])
+  const invoke = (program, args, options) => {
+    calls.push({ program, verb: args[1], args, options })
+    if (args[1] === 'find-certificate') {
+      if (listing instanceof Error) throw listing
+      return listing.map(hash => `SHA-1 hash: ${'B'.repeat(40)}\nSHA-256 hash: ${hash}\n`).join('')
+    }
+    const failure = args[1] === 'remove-trusted-cert' ? trust : deletion
+    if (failure) throw Object.assign(new Error('synthetic cleanup failure'), failure)
+    return undefined
+  }
+  return { calls, invoke }
+}
+
+test('teardown proves fixture removal from the system keychain and bounds every operation', () => {
+  const { removeFixtureTrust } = require('./native_acceptance_smoke.cjs')
+  const { calls, invoke } = trustFixture()
+  assert.deepEqual(removeFixtureTrust('/fixture/cert.pem', FIXTURE_HASH, invoke), [])
   assert.deepEqual(calls.map(call => call.args), [
     ['/usr/bin/security', 'remove-trusted-cert', '-d', '/fixture/cert.pem'],
-    ['/usr/bin/security', 'delete-certificate', '-Z', 'A'.repeat(64), '/Library/Keychains/System.keychain'],
+    ['/usr/bin/security', 'delete-certificate', '-Z', FIXTURE_HASH, '/Library/Keychains/System.keychain'],
+    ['/usr/bin/security', 'find-certificate', '-a', '-Z', '/Library/Keychains/System.keychain'],
   ])
   for (const call of calls) {
     assert.equal(call.program, '/usr/bin/sudo')
     assert.equal(call.options.timeout, 30000)
-    assert.equal(call.options.stdio, 'ignore')
+    assert.deepEqual(call.options.stdio, call.verb === 'find-certificate' ? ['ignore', 'pipe', 'ignore'] : 'ignore')
   }
-  const attempted = []
-  const fail = (_program, args) => { attempted.push(args[1]); throw new Error('synthetic cleanup failure') }
-  assert.equal(removeFixtureTrust('/fixture/cert.pem', 'A'.repeat(64), fail).length, 2)
-  assert.deepEqual(attempted, ['remove-trusted-cert', 'delete-certificate'])
 })
 
-test('trust cleanup distinguishes timeout and exit status without retaining raw errors', () => {
+test('a hung admin trust round-trip does not fail a teardown that removed the certificate', () => {
   const { removeFixtureTrust } = require('./native_acceptance_smoke.cjs')
-  const secret = 'synthetic-cleanup-secret-never-exported'
-  const attempts = []
-  const invoke = (_program, args, options) => {
-    attempts.push(args[1])
-    assert.equal(options.stdio, 'ignore')
-    assert.equal(options.timeout, 30000)
-    const error = new Error(secret)
-    Object.assign(error, { command: secret, env: { token: secret }, stdout: secret, stderr: secret })
-    if (args[1] === 'remove-trusted-cert') Object.assign(error, { code: 'ETIMEDOUT', status: null, signal: 'SIGTERM' })
-    else Object.assign(error, { status: 1, signal: null })
-    throw error
-  }
-  const failures = removeFixtureTrust('/fixture/cert.pem', 'A'.repeat(64), invoke)
-  assert.deepEqual(attempts, ['remove-trusted-cert', 'delete-certificate'])
-  assert.deepEqual(failures, [
-    'Temporary fixture admin trust cleanup failed {"code":"ETIMEDOUT","exitStatus":null,"signal":"SIGTERM"}',
+  const { calls, invoke } = trustFixture({ trust: HANG })
+  assert.deepEqual(removeFixtureTrust('/fixture/cert.pem', FIXTURE_HASH, invoke), [])
+  assert.deepEqual(calls.map(call => call.verb), ['remove-trusted-cert', 'delete-certificate', 'find-certificate'])
+})
+
+test('an already-absent fixture certificate satisfies teardown', () => {
+  const { removeFixtureTrust } = require('./native_acceptance_smoke.cjs')
+  const { invoke } = trustFixture({ deletion: { status: 44, signal: null } })
+  assert.deepEqual(removeFixtureTrust('/fixture/cert.pem', FIXTURE_HASH, invoke), [])
+})
+
+test('a surviving fixture certificate fails teardown after the retry, whatever deletion reported', () => {
+  const { removeFixtureTrust } = require('./native_acceptance_smoke.cjs')
+  const surviving = trustFixture({ trust: HANG, listing: [FIXTURE_HASH] })
+  assert.deepEqual(removeFixtureTrust('/fixture/cert.pem', FIXTURE_HASH, surviving.invoke), [
+    'Temporary fixture certificate cleanup failed {"code":null,"exitStatus":null,"signal":null}',
+  ])
+  assert.deepEqual(surviving.calls.map(call => call.verb), ['remove-trusted-cert', 'delete-certificate', 'find-certificate', 'delete-certificate', 'find-certificate'])
+  const refused = trustFixture({ deletion: { status: 1, signal: null }, listing: [FIXTURE_HASH] })
+  assert.deepEqual(removeFixtureTrust('/fixture/cert.pem', FIXTURE_HASH, refused.invoke), [
     'Temporary fixture certificate cleanup failed {"code":null,"exitStatus":1,"signal":null}',
   ])
-  assert(!failures.join('; ').includes(secret))
+})
+
+test('an unreadable keychain listing fails teardown instead of claiming removal', () => {
+  const { removeFixtureTrust } = require('./native_acceptance_smoke.cjs')
+  const { invoke } = trustFixture({ listing: Object.assign(new Error('synthetic'), HANG) })
+  const failures = removeFixtureTrust('/fixture/cert.pem', FIXTURE_HASH, invoke)
+  assert.deepEqual(failures, ['Temporary fixture admin trust cleanup failed {"code":"ETIMEDOUT","exitStatus":null,"signal":"SIGTERM"}'])
   const { finalizeNativeReceipt } = require('./native_acceptance_network.cjs')
   const provisional = { scope: 'native-smoke', status: 'pending-parent-validation', sessionCleanupSucceeded: true, cspProbeObserved: true }
   const network = { probeReports: 1, candidateViolations: 0, malformedReports: 0, httpWrites: 0, policySha256: 'a'.repeat(64) }
@@ -360,12 +384,9 @@ test('trust cleanup distinguishes timeout and exit status without retaining raw 
 test('trust cleanup excludes arbitrary code, status and signal payloads', () => {
   const { removeFixtureTrust } = require('./native_acceptance_smoke.cjs')
   const secret = 'synthetic-untrusted-process-field'
-  let attempts = 0
-  const failures = removeFixtureTrust('/fixture/cert.pem', 'A'.repeat(64), () => {
-    attempts++
-    throw Object.assign(new Error(secret), { code: secret, status: attempts === 1 ? secret : 999999, signal: secret })
-  })
-  assert.equal(attempts, 2)
+  const { invoke } = trustFixture({ deletion: { code: secret, status: 999999, signal: secret }, listing: [FIXTURE_HASH] })
+  const failures = removeFixtureTrust('/fixture/cert.pem', FIXTURE_HASH, invoke)
+  assert.equal(failures.length, 1)
   assert(failures.every(value => value.endsWith('{"code":"other","exitStatus":null,"signal":null}')))
   assert(!failures.join('; ').includes(secret))
 })
