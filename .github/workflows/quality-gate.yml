@@ -119,6 +119,8 @@ jobs:
             .github/requirements-fuzz.txt
             .github/requirements-workflow-contracts.txt
       - run: 'python3 -m pip install --require-hashes --only-binary=:all: -r .github/requirements-workflow-contracts.txt'
+      - name: Verify uv.lock records every pinned requirement
+        run: python3 scripts/check_locked_dependencies.py
       - run: python3 scripts/workflow_contracts.py
       - run: python3 scripts/workflow_contracts.py --workflow-layout
       - run: python3 -m unittest discover -s .github/workflow-tests -p 'test_*.py'
@@ -163,7 +165,7 @@ jobs:
       - scope
       - check-0
     if: ${{ needs.scope.outputs.run == 'true' }}
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/coverage-upload.yml@e85d150a3c4fea8c1767a56246eacae02ef53baf # main
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/coverage-upload.yml@9b25982f1a5ce8f9e99efa08d28ac5f276a47036 # main
     permissions:
       contents: read
       actions: read
