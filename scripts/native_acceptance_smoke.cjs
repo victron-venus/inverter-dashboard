@@ -34,17 +34,37 @@ function trustCleanupStatus(error) {
   return status
 }
 
+const SYSTEM_KEYCHAIN = '/Library/Keychains/System.keychain'
+
+function listedCertificateHashes(listing) {
+  const hashes = new Set()
+  for (const match of String(listing).matchAll(/^SHA-(?:1|256) hash: ([0-9A-Fa-f]+)$/gm)) hashes.add(match[1].toLowerCase())
+  return hashes
+}
+
 function removeFixtureTrust(cert, fingerprint, invoke = execFileSync) {
   const failures = []
-  const actions = [
-    { args: ['remove-trusted-cert', '-d', cert], error: 'Temporary fixture admin trust cleanup failed' },
-    { args: ['delete-certificate', '-Z', fingerprint, '/Library/Keychains/System.keychain'], error: 'Temporary fixture certificate cleanup failed' },
-  ]
-  for (const action of actions) {
-    // Child output and Error.message can contain command arguments or environment
-    // details. Retain only bounded exit primitives, never raw subprocess text.
-    try { invoke('/usr/bin/sudo', ['/usr/bin/security', ...action.args], { stdio: 'ignore', timeout: 30000, env: { ...process.env, PATH: TRUSTED_PATH } }) }
-    catch (error) { failures.push(`${action.error} ${JSON.stringify(trustCleanupStatus(error))}`) }
+  // Child output and Error.message can contain command arguments or environment
+  // details. Every operation stays bounded and only bounded exit primitives are retained.
+  const security = (args, stdio = 'ignore') => invoke('/usr/bin/sudo', ['/usr/bin/security', ...args], { stdio, timeout: 30000, env: { ...process.env, PATH: TRUSTED_PATH } })
+  const remainingCertificates = () => {
+    try { return { hashes: listedCertificateHashes(security(['find-certificate', '-a', '-Z', SYSTEM_KEYCHAIN], ['ignore', 'pipe', 'ignore'])) } }
+    catch (error) { return { error } }
+  }
+  // Removing admin trust settings is an authorization round-trip that can block on a
+  // prompt no hosted runner can answer, so it is attempted but never the proof of
+  // removal. The outcome — the fixture certificate is gone from the system keychain —
+  // is what decides, and it is retried before it fails.
+  try { security(['remove-trusted-cert', '-d', cert]) } catch { /* outcome checked below */ }
+  for (let pass = 0; pass < 2; pass += 1) {
+    let deletion = null
+    try { security(['delete-certificate', '-Z', fingerprint, SYSTEM_KEYCHAIN]) } catch (error) { deletion = error }
+    const remaining = remainingCertificates()
+    if (remaining.hashes && !remaining.hashes.has(fingerprint.toLowerCase())) return failures
+    if (pass === 1) {
+      const label = remaining.hashes ? 'Temporary fixture certificate cleanup failed' : 'Temporary fixture admin trust cleanup failed'
+      failures.push(`${label} ${JSON.stringify(trustCleanupStatus(deletion ?? remaining.error))}`)
+    }
   }
   return failures
 }
