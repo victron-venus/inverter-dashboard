@@ -38,7 +38,7 @@ test = [
 # calls have to be part of the lock instead of ad-hoc `--with` installs.
 dev = [
     "pytest-cov==7.1.0",
-    "ruff==0.17.7",
+    "ruff==0.17.8",
 ]
 
 [dependency-groups]
