@@ -62,7 +62,7 @@ jobs:
         run: node --test scripts/browser-scenarios-contract.test.cjs scripts/pwa_acceptance.test.cjs scripts/packaged_browser_contract.test.cjs
   browser-compatibility:
     name: Embedded frontend browser acceptance
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/typescript-ci.yml@909a3f8a0d3100af95171835ea9c3a45df2c4d86 # v0.1.20
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/typescript-ci.yml@7bfbe9d92582b138fe3c7d27c2b199cb3dfc97cf # v0.1.20
     permissions:
       contents: read
     with:
@@ -104,7 +104,7 @@ jobs:
           uv run --no-sync --no-build python -m pytest tests/test_darwin_certificate.py -v
   coverage:
     name: Python coverage
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/python-ci.yml@909a3f8a0d3100af95171835ea9c3a45df2c4d86  # main
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/python-ci.yml@7bfbe9d92582b138fe3c7d27c2b199cb3dfc97cf  # main
     permissions:
       contents: read
     with:
@@ -118,7 +118,7 @@ jobs:
       coverage-artifact-name: coverage-python
   ci:
     name: CI
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/runner-ladder.yml@909a3f8a0d3100af95171835ea9c3a45df2c4d86
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/runner-ladder.yml@7bfbe9d92582b138fe3c7d27c2b199cb3dfc97cf
     permissions:
       contents: read
       actions: write
