@@ -1,5 +1,5 @@
 {
-  "counter": 273,
+  "counter": 274,
   "plans": {
     "34792077827": {
       "parent": null,
@@ -4094,6 +4094,21 @@
         "source_sha": "77d8f5704a0660b5cfeb4d58a23ba3d397bb1ad3",
         "tag": "v1.8.37-beta.1",
         "version": "1.8.37-beta.1"
+      }
+    },
+    "51811139762": {
+      "parent": null,
+      "plan": {
+        "base_version": "1.8.37",
+        "build_number": 274,
+        "channel": "beta",
+        "policy_sha256": "79128539e39df8f84b81413ae0a1adcdf011655c779a60ef9a9394f247f5f556",
+        "promotion": "promote-bytes",
+        "schema_version": 1,
+        "sequence": 2,
+        "source_sha": "ee5215f04300c9f623b9ae38b2cceda5816bd4e9",
+        "tag": "v1.8.37-beta.2",
+        "version": "1.8.37-beta.2"
       }
     }
   },
