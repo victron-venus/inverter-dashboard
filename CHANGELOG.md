@@ -5,7 +5,81 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.8.36] - Unreleased
+## [1.8.37] - Unreleased
+
+### Changed
+
+- ci: render the toolkit pin at ff76c053 (#475)
+- ci: render the toolkit pin at 20b6abe6 (#474)
+- ci: render the toolkit pin at 7bfbe9d9 (#473)
+- ci: render the toolkit pin at 909a3f8a (#472)
+- ci: render the toolkit pin at 231c9f82 (#469)
+- ci: render the toolkit pin at 15f3990e (#468)
+- ci: render the toolkit pin at d6d58413 (#467)
+- ci: render the toolkit pin at 9b25982f (#466)
+- ci: render the toolkit pin at e85d150a (#464)
+- ci: prove Safari fixture trust removal by outcome, not by the trust round-trip (#463)
+- chore(deps): update application dependencies (#462)
+- ci: render the toolkit pin at f10f62fe (#461)
+- chore(deps): update application dependencies (#460)
+- chore(deps): update github actions and reusable workflows (#457)
+- ci: render the toolkit pin at e8b0536b (#459)
+- chore(release): base version 1.8.35 → 1.8.36 for the 2026-12-20 publication (#458)
+- ci: render the toolkit pin at cb4d137b (#456)
+- ci: render the toolkit pin at f54b96a9 (#455)
+- ci: render the toolkit pin at 16fa162d (#454)
+- ci: render the toolkit pin at 938ad185 (#453)
+- ci: render the toolkit pin at fb307909 (#452)
+- ci: render the toolkit pin at ef16a77c (#451)
+- ci: render the toolkit pin at 9a977edb (#450)
+- ci: render the toolkit pin at 519b64d2 (#449)
+- ci: render the toolkit pin at 4f9519d2 (#448)
+- ci: render the toolkit pin at 193c1c98 (#447)
+- ci: render the toolkit pin at 5dbab6f5 (#446)
+- ci: render the toolkit pin at 83e3e723 (#444)
+- ci: render the toolkit pin at 6340be59 (#443)
+- ci: render at toolkit 89b4bf4a (#442)
+- chore(deps): update github actions and reusable workflows (#440)
+- scorecard: build the scanner with the Go the adapter requires (#439)
+- chore(deps): update github actions and reusable workflows (#438)
+- ci: render at toolkit 4ca9fd7b (six-tier runner ladder) (#437)
+- ci: re-vendor onto the 955981c5 toolkit and its bundles (#436)
+- ci: re-vendor onto the f4e4630b toolkit and its bundles (#435)
+- ci: pin the runner ladder to dcfc971a (#434)
+- ci: keep the browser qualification callers at the rendered revision (#433)
+- ci: re-render the release engine at the merged toolkit revision (#432)
+- chore(deps): update application dependencies (#430)
+- ci: pin the runner ladder to 70e50681 (#431)
+- ci: pin the runner ladder to the merged toolkit revision (#429)
+- chore(deps): update github actions and reusable workflows (#425)
+- ci: unify the toolkit pin on one revision (#428)
+- chore(deps): update application dependencies (#427)
+- ci: pin the runner ladder at 3212794 (#426)
+- chore(ci): move the toolkit pin to 4978df4 (#424)
+- fix(sonar): use the shell rule repository in the multicriteria entries (#423)
+- chore(sonar): drop a multicriteria entry that can never match (#422)
+- ci: point the runner ladder at the revision that cancels only stuck tiers (#421)
+- chore(ci): render the release tooling from the current toolkit revision (#420)
+- ci: install the coverage job's tools from the lock (#419)
+- ci: move the vendored toolkit files to the current revision (#418)
+- ci: align the remaining toolkit callers with the recorded revision (#417)
+- ci: move the browser-engine caller onto the recorded toolkit revision (#416)
+- ci: declare the single-entry release queue and re-render the toolkit (#415)
+- chore(ci): retarget local workflow toolkit pins to current revision (#414)
+- ci: declare the single-entry release queue and re-render the toolkit (#413)
+- ci: declare the single-entry release queue and re-render the toolkit (#412)
+- ci: declare the single-entry release queue and re-render the toolkit (#411)
+- and 542 further commit(s) between `v1.8.36` and the default branch.
+
+### Upgrade
+
+TODO(release-owner)
+
+### Security
+
+TODO(release-owner)
+
+## [1.8.36] - 2026-12-21
 
 ### Added
 
